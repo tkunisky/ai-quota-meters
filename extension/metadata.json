@@ -1,0 +1,9 @@
+{
+  "uuid": "quota-meters@tim.kunisky",
+  "name": "AI Quota Meters",
+  "description": "Display remaining Claude Code, Codex, and Antigravity AI service quotas in the Ubuntu top bar.",
+  "shell-version": [
+    "3.36"
+  ],
+  "version": 1
+}
