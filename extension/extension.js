@@ -57,6 +57,7 @@ function levelColor(percent) {
     if (percent <= 5) return { r: 0.78, g: 0.22, b: 0.20, hex: '#c73833' };
     if (percent <= 15) return { r: 0.89, g: 0.34, b: 0.32, hex: '#e35752' };
     if (percent <= 25) return { r: 0.90, g: 0.67, b: 0.24, hex: '#e6ab3d' };
+    if (percent <= 50) return { r: 0.64, g: 0.78, b: 0.24, hex: '#a3c73d' };
     return { r: 0.26, g: 0.72, b: 0.51, hex: '#42b883' };
 }
 
