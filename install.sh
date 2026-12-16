@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-UUID="quota-meters@tim.kunisky"
+UUID="ai-quota-meters@local"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_DIR="$SCRIPT_DIR/extension"
 DEST_DIR="$HOME/.local/share/gnome-shell/extensions/$UUID"

@@ -17,7 +17,7 @@ GNOME Shell extension (Ubuntu 20.04 / GNOME Shell 3.36) that displays remaining 
 - `extension/stylesheet.css` — Top bar, dark tooltip, and Yaru light popup menu styles.
 - `extension/quota_fetch.py` — Standalone Python 3.8+ async CLI quota probe and atomic cache updater (also symlinked at `./quota_fetch.py`).
 - `extension/icons/` — Monochrome SVG logos (light for the dark top bar/tooltip, dark for the light popup menu).
-- `install.sh` — Symlinks `extension/` to `~/.local/share/gnome-shell/extensions/quota-meters@tim.kunisky` and enables it.
+- `install.sh` — Symlinks `extension/` to `~/.local/share/gnome-shell/extensions/ai-quota-meters@local` and enables it.
 
 ## Install / Uninstall
 

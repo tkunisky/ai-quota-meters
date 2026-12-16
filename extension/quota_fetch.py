@@ -24,7 +24,7 @@ DEFAULT_CACHE = CACHE_DIR / "snapshot.json"
 SESSION_VARIABLES = ("CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "CODEX_THREAD_ID")
 
 # Matches Claude Code /usage lines such as:
-# "Current week (all models): 74% used · day 5 of 7 · resets Dec 16, 4pm (America/New_York)"
+# "Current week (all models): 50% used · day 3 of 7 · resets Jan 15, 4pm (UTC)"
 USAGE_LINE = re.compile(
     r"^(.+?):\s*(\d+(?:\.\d+)?)% used(?:\s*[·•|]\s*(?!\s|resets\b)[^·•|\n]*)*"
     r"(?:\s*[·•|]\s*resets\s+([^(\n]+?)\s*(?:\(([^)]*)\))?)?\s*$",
