@@ -370,12 +370,16 @@ var QuotaMeters = class QuotaMeters {
             const innerH = Math.max(1, height - m.border * 2);
             const innerW = Math.max(1, width - m.border * 2);
 
-            // Background track covering full height inside the crisp outer frame
-            cr.setSourceRGBA(1.0, 1.0, 1.0, 0.13);
+            // A missing CLI gets one empty dark track, with the usual sides and icon.
+            const missing = svc && svc.cli_missing;
+            if (missing)
+                cr.setSourceRGBA(0.06, 0.06, 0.06, 1.0);
+            else
+                cr.setSourceRGBA(1.0, 1.0, 1.0, 0.13);
             cr.rectangle(m.border, m.border, innerW, innerH);
             cr.fill();
 
-            if (!bars.length) {
+            if (!bars.length && !missing) {
                 cr.setSourceRGBA(1.0, 1.0, 1.0, 0.22);
                 const ph = Math.max(2, Math.round(innerH * 0.25));
                 cr.rectangle(m.border, m.border + innerH - ph, innerW, ph);

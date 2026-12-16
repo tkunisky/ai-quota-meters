@@ -306,10 +306,15 @@ def _format_claude_plan(auth_payload, result_text):
     return None
 
 
-async def _probe_claude(cwd, env):
-    binary = shutil.which("claude", path=env["PATH"])
+def _find_cli(name, env):
+    binary = shutil.which(name, path=env["PATH"])
     if not binary:
-        return None, None, None, "claude CLI not found"
+        raise FileNotFoundError(f"{name} CLI not found")
+    return binary
+
+
+async def _probe_claude(cwd, env):
+    binary = _find_cli("claude", env)
     usage_out, auth_out = await asyncio.gather(
         _run_command([binary, "-p", "/usage", "--output-format", "json"], cwd, env, timeout=60),
         _run_command([binary, "auth", "status"], cwd, env, timeout=15),
@@ -346,9 +351,7 @@ async def _probe_claude(cwd, env):
 
 
 async def _probe_codex(cwd, env):
-    binary = shutil.which("codex", path=env["PATH"])
-    if not binary:
-        return None, None, None, "codex CLI not found"
+    binary = _find_cli("codex", env)
     try:
         proc = await asyncio.create_subprocess_exec(
             binary,
@@ -454,9 +457,7 @@ def _antigravity_family(report, family):
 
 
 async def _probe_gemini(cwd, env):
-    binary = shutil.which("agy", path=env["PATH"])
-    if not binary:
-        return None, None, None, "agy CLI not found"
+    binary = _find_cli("agy", env)
     out = await _run_command([binary, "usage", "--output-format", "json"], cwd, env, timeout=60)
     report = _json_in(out)
     windows, resets, _ = _antigravity_family(report, "Gemini")
@@ -503,11 +504,13 @@ async def probe_all(cwd):
     results = {}
     for (sid, name, harness, _), outcome in zip(SERVICE_SPECS, outcomes):
         if isinstance(outcome, BaseException):
+            missing = isinstance(outcome, FileNotFoundError)
             results[sid] = {
                 "id": sid,
                 "name": name,
                 "harness": harness,
-                "error": f"{type(outcome).__name__}: {outcome}",
+                "cli_missing": missing,
+                "error": str(outcome) if missing else f"{type(outcome).__name__}: {outcome}",
                 "attempt_epoch": now,
                 "attempt": iso_local(now),
             }
@@ -561,7 +564,8 @@ def refresh_and_save(cache_path):
         for sid, name, harness, _ in SERVICE_SPECS:
             new_entry = fresh.get(sid)
             prev_entry = old_services.get(sid)
-            if new_entry and new_entry.get("bars"):
+            # Keep previous readings for transient failures, but clear them on uninstall.
+            if new_entry and (new_entry.get("bars") or new_entry.get("cli_missing")):
                 merged_services.append(new_entry)
             elif prev_entry and prev_entry.get("bars"):
                 kept = dict(prev_entry)
