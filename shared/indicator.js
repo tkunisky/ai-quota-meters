@@ -20,7 +20,7 @@ const STALE_AFTER_SEC = 20 * 60;    // Dim readings older than 20 minutes
 const CACHE_WARM_SEC = 120;         // Trigger background refresh on startup if cache older than 2m
 const BAR_WIDTH = 7;                // Logical px width of each vertical bar
 const BAR_SEP = 1;                  // Logical px dark glue hairline between adjacent bars
-const FRAME_BORDER = 1;             // Logical px outer frame around a service's glued bars
+const SIDE_BORDER = 1;              // Logical px on the left and right of each service
 
 const SERVICES = [
     { id: 'claude', name: 'Anthropic', harness: 'Claude Code', icon: 'claude.svg', darkIcon: 'claude-dark.svg', iconSize: 15 },
@@ -232,7 +232,7 @@ var QuotaMeters = class QuotaMeters {
             sf,
             barW: Math.round(BAR_WIDTH * sf),
             sepW: Math.max(1, Math.round(BAR_SEP * sf)),
-            border: Math.max(1, Math.round(FRAME_BORDER * sf)),
+            border: Math.max(1, Math.round(SIDE_BORDER * sf)),
         };
     }
 
@@ -367,7 +367,6 @@ var QuotaMeters = class QuotaMeters {
             const svc = this._serviceById[serviceId];
             const bars = (svc && Array.isArray(svc.bars)) ? svc.bars : [];
             const isHoveredService = this._hoveredServiceId === serviceId;
-            const innerH = Math.max(1, height - m.border * 2);
             const innerW = Math.max(1, width - m.border * 2);
 
             // A missing CLI gets one empty dark track, with the usual sides and icon.
@@ -376,13 +375,13 @@ var QuotaMeters = class QuotaMeters {
                 cr.setSourceRGBA(0.06, 0.06, 0.06, 1.0);
             else
                 cr.setSourceRGBA(1.0, 1.0, 1.0, 0.13);
-            cr.rectangle(m.border, m.border, innerW, innerH);
+            cr.rectangle(m.border, 0, innerW, height);
             cr.fill();
 
             if (!bars.length && !missing) {
                 cr.setSourceRGBA(1.0, 1.0, 1.0, 0.22);
-                const ph = Math.max(2, Math.round(innerH * 0.25));
-                cr.rectangle(m.border, m.border + innerH - ph, innerW, ph);
+                const ph = Math.max(2, Math.round(height * 0.25));
+                cr.rectangle(m.border, height - ph, innerW, ph);
                 cr.fill();
             } else {
                 const count = bars.length;
@@ -394,40 +393,39 @@ var QuotaMeters = class QuotaMeters {
 
                     if (pct > 0) {
                         const minFill = Math.max(2, Math.round(2 * m.sf));
-                        const fillH = Math.max(minFill, Math.round((pct / 100) * innerH));
-                        const by = m.border + innerH - fillH;
+                        const fillH = Math.max(minFill, Math.round((pct / 100) * height));
+                        const by = height - fillH;
                         cr.setSourceRGBA(col.r, col.g, col.b, 0.96);
                         cr.rectangle(bx, by, m.barW, fillH);
                         cr.fill();
                     } else {
                         const emptyH = Math.max(2, Math.round(2 * m.sf));
                         cr.setSourceRGBA(col.r, col.g, col.b, 0.90);
-                        cr.rectangle(bx, m.border + innerH - emptyH, m.barW, emptyH);
+                        cr.rectangle(bx, height - emptyH, m.barW, emptyH);
                         cr.fill();
                     }
 
                     // Subtle highlight on the specific hovered bar
                     if (isHoveredService && this._hoveredBarIndex === i) {
                         cr.setSourceRGBA(1.0, 1.0, 1.0, 0.24);
-                        cr.rectangle(bx, m.border, m.barW, innerH);
+                        cr.rectangle(bx, 0, m.barW, height);
                         cr.fill();
                     }
 
                     // Dark glue divider between adjacent bars in this service
                     if (i < count - 1) {
                         cr.setSourceRGBA(0.0, 0.0, 0.0, 0.65);
-                        cr.rectangle(bx + m.barW, m.border, m.sepW, innerH);
+                        cr.rectangle(bx + m.barW, 0, m.sepW, height);
                         cr.fill();
                     }
                 }
             }
 
-            // Crisp outer frame around the glued bar block
+            // Keep only the vertical edges so tracks and fills meet the panel edges.
             cr.setSourceRGBA(1.0, 1.0, 1.0, isHoveredService ? 0.48 : 0.24);
-            cr.setLineWidth(m.border);
-            const half = m.border / 2.0;
-            cr.rectangle(half, half, width - m.border, height - m.border);
-            cr.stroke();
+            cr.rectangle(0, 0, m.border, height);
+            cr.rectangle(width - m.border, 0, m.border, height);
+            cr.fill();
         } finally {
             cr.$dispose();
         }

@@ -45,7 +45,7 @@ On X11, if the shell hasn't discovered the extension yet, press Alt+F2, type `r`
 
 ## Reading the meters
 
-- Each bar shows the remaining percentage for one quota window. Longer windows come first, with general limits before model-specific limits.
+- Each bar spans the full panel height. Its fill shows the remaining percentage for one quota window. Longer windows come first, with general limits before model-specific limits.
 - A dim icon and solid dark empty bar mean the CLI is missing. A temporary fetch failure keeps the last reading. Readings older than 20 minutes dim.
 - Hover over a bar for its percentage, reset time and countdown. A green arrow and count show any manual resets available.
 - Click for the full breakdown, including Antigravity's secondary pool when available, or to refresh manually.
