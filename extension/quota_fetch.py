@@ -353,10 +353,6 @@ async def _probe_codex(cwd, env):
         proc = await asyncio.create_subprocess_exec(
             binary,
             "app-server",
-            "-c",
-            "mcp_servers.emacs.enabled=false",
-            "-c",
-            "mcp_servers.openaiDeveloperDocs.enabled=false",
             cwd=cwd,
             env=env,
             stdin=asyncio.subprocess.PIPE,
@@ -420,6 +416,8 @@ async def _probe_codex(cwd, env):
             resets[wname] = when
 
     if not windows:
+        if proc.returncode and proc.returncode > 0:
+            return None, None, None, f"codex app-server exited with status {proc.returncode}"
         return None, None, None, "no reading from codex app-server"
     meta = {}
     if bucket.get("planType"):
