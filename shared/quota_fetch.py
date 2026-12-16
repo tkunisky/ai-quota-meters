@@ -2,7 +2,7 @@
 """Fetch remaining AI service quotas from Claude Code, Codex, and Antigravity CLIs.
 
 Makes no model requests. Caches readings to ~/.cache/quota-meters/snapshot.json
-and prints a normalized JSON payload for the GNOME Shell extension.
+and prints a normalized JSON payload for the GNOME Shell extension and Cinnamon applet.
 """
 
 import argparse
@@ -602,7 +602,7 @@ def _handle_term(_signum, _frame):
 
 def main():
     signal.signal(signal.SIGTERM, _handle_term)
-    parser = argparse.ArgumentParser(description="Fetch AI CLI quotas for the Ubuntu top bar.")
+    parser = argparse.ArgumentParser(description="Fetch AI CLI quotas for the desktop panel.")
     parser.add_argument("--cached", action="store_true", help="Print cached snapshot without probing CLIs.")
     parser.add_argument("--max-age", type=float, default=None, help="Use cache if fresher than this many seconds.")
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="Path to cache JSON file.")

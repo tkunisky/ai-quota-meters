@@ -1,36 +1,64 @@
-# AI Quota Meters (Ubuntu Top Bar)
+# AI Quota Meters
 
-GNOME Shell extension (Ubuntu 20.04 / GNOME Shell 3.36) that displays remaining AI service quotas for **Claude Code** (Anthropic), **Codex** (OpenAI), and **Antigravity** (Google Gemini) in the Ubuntu top bar.
+Show remaining Claude Code, Codex and Antigravity quotas in the desktop panel.
 
-## What it shows
+| Distro | Desktop | What gets installed | Source |
+| --- | --- | --- | --- |
+| Linux Mint 22.1 | Cinnamon 6.4 | Applet on the right side of the first horizontal panel, normally at the bottom | [cinnamon/](cinnamon/) |
+| Ubuntu 20.04 | GNOME Shell 3.36 | Extension on the right side of the top bar | [gnome/](gnome/) |
 
-- Monochrome logos for **Claude**, **OpenAI**, and **Gemini**, each followed by full-height vertical quota bars glued together with no text labels.
-- When a service has manual quota resets available (e.g. Codex `rateLimitResetCredits`), a small green circle-arrow and count appear immediately to the right of its bars, with details in the hover tooltip and click menu.
-- Bars are ordered by decreasing time span and increasing specificity (e.g. `1w (all models)` → `1w (Fable)` → `1d` → `5h`).
-- **Hover** over a service or individual bar for a focused dark tooltip showing exact percentages, reset times, and countdowns (highlighting the hovered bar).
-- **Click** to open the full dropdown breakdown for all three services (including Antigravity's Claude & GPT pool if present) plus a manual **Refresh** button.
-- Refreshes automatically in the background every 5 minutes using the installed `claude`, `codex`, and `agy` CLIs (no model requests) and caches readings to `~/.cache/quota-meters/snapshot.json`.
+Choose by desktop if you use a different distro. The GNOME extension targets the legacy 3.36 API.
 
-## Files
+## Install
 
-- `extension/extension.js` — GNOME Shell 3.36 panel indicator, Cairo bar renderer, hover tooltip, and popup menu.
-- `extension/stylesheet.css` — Top bar, dark tooltip, and Yaru light popup menu styles.
-- `extension/quota_fetch.py` — Standalone Python 3.8+ async CLI quota probe and atomic cache updater (also symlinked at `./quota_fetch.py`).
-- `extension/icons/` — Monochrome SVG logos (light for the dark top bar/tooltip, dark for the light popup menu).
-- `install.sh` — Symlinks `extension/` to `~/.local/share/gnome-shell/extensions/ai-quota-meters@local` and enables it.
-
-## Install / Uninstall
+From this checkout, run the following as your desktop user.
 
 ```bash
 ./install.sh install
-./install.sh uninstall
 ```
 
-On X11, if you edit `extension.js`, reload GNOME Shell with `Alt+F2` → `r` → `Enter`.
+The installer detects the desktop. If both desktops are installed and you're connected over SSH, specify the target explicitly.
 
-To test the quota fetcher standalone:
+| Desktop | Install | Uninstall |
+| --- | --- | --- |
+| Cinnamon | `./install.sh install cinnamon` | `./install.sh uninstall cinnamon` |
+| GNOME Shell | `./install.sh install gnome` | `./install.sh uninstall gnome` |
+
+Both installations use symlinks, so keep this checkout in place. The installer leaves other installations alone.
+
+### Linux Mint with Cinnamon
+
+The installer links `cinnamon/` into `~/.local/share/cinnamon/applets/` and enables the applet using the system Python and PyGObject. It places the meters at the start of the panel's right-hand group. Running the installer again keeps any position you chose.
+
+After editing JavaScript, reload just the applet with this command.
 
 ```bash
-python3 quota_fetch.py          # live probe + update cache
-python3 quota_fetch.py --cached # print cached snapshot
+gdbus call --session --dest org.Cinnamon --object-path /org/Cinnamon \
+  --method org.Cinnamon.ReloadXlet ai-quota-meters@local APPLET
 ```
+
+### Ubuntu with GNOME Shell
+
+The installer links `gnome/` into `~/.local/share/gnome-shell/extensions/` and asks GNOME Shell to enable it. If you installed an older version, rerun `./install.sh install gnome` to migrate this checkout to the new identifier, `ai-quota-meters@local`.
+
+On X11, if the shell hasn't discovered the extension yet, press Alt+F2, type `r` and press Enter. Then run `gnome-extensions enable ai-quota-meters@local`.
+
+## Reading the meters
+
+- Each bar shows the remaining percentage for one quota window. Longer windows come first, with general limits before model-specific limits.
+- A temporary fetch failure keeps the last reading. Readings older than 20 minutes dim.
+- Hover over a bar for its percentage, reset time and countdown. A green arrow and count show any manual resets available.
+- Click for the full breakdown, including Antigravity's secondary pool when available, or to refresh manually.
+
+## Shared code and data
+
+Both desktops use [shared/indicator.js](shared/indicator.js), [shared/stylesheet.css](shared/stylesheet.css) and the [same icons](shared/icons/). The desktop folders contain the entry points, metadata and links to those shared files.
+
+[shared/quota_fetch.py](shared/quota_fetch.py) requires Python 3.8+ and checks the installed `claude`, `codex` and `agy` CLIs every five minutes while the meters are running. Sign in to the CLIs you use. The fetcher reads usage without requesting model completions. It saves the snapshot to `~/.cache/quota-meters/snapshot.json` by default.
+
+```bash
+python3 quota_fetch.py          # Fetch usage and update the cache
+python3 quota_fetch.py --cached # Print the saved snapshot without contacting services
+```
+
+Run `python3 -m unittest discover -s tests` for offline checks. They use temporary settings and simulated CLI responses. The Cinnamon installer test needs the Cinnamon settings schema.

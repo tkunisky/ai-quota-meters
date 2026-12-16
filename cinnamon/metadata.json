@@ -1,0 +1,9 @@
+{
+  "uuid": "ai-quota-meters@local",
+  "name": "AI Quota Meters",
+  "description": "Display Claude Code, Codex and Antigravity quotas on a horizontal Cinnamon panel.",
+  "icon": "utilities-system-monitor",
+  "cinnamon-version": ["6.4"],
+  "max-instances": 1,
+  "version": "1.0"
+}

@@ -1,4 +1,9 @@
-/* AI Quota Meters — GNOME Shell 3.36 top bar styling */
+/* AI Quota Meters — GNOME Shell and Cinnamon */
+
+.applet-box.quota-meters-button {
+    padding: 0px 6px;
+    margin: 0px;
+}
 
 #panel .panel-button.quota-meters-button {
     padding-top: 0px;
@@ -42,7 +47,7 @@
     color: #5cd69d;
 }
 
-/* Hover tooltip (dark popover below dark top bar) */
+/* Hover tooltip */
 .quota-tooltip {
     background-color: rgba(28, 30, 34, 0.96);
     border: 1px solid rgba(255, 255, 255, 0.16);
@@ -260,4 +265,39 @@
 
 .quota-refresh-button:active {
     background-color: rgba(0, 0, 0, 0.16);
+}
+
+/* Dark popups, including Mint-Y-Dark */
+.quota-menu-dark .quota-menu-title,
+.quota-menu-dark .quota-menu-bar-name,
+.quota-menu-dark .quota-menu-bar-pct,
+.quota-menu-dark .quota-menu-plan,
+.quota-menu-dark .quota-refresh-button {
+    color: #f4f5f4;
+}
+
+.quota-menu-dark .quota-menu-harness,
+.quota-menu-dark .quota-menu-reset,
+.quota-menu-dark .quota-menu-resets-detail,
+.quota-menu-dark .quota-menu-secondary-title,
+.quota-menu-dark .quota-menu-updated {
+    color: #b1b8bf;
+}
+
+.quota-menu-dark .quota-menu-divider,
+.quota-menu-dark .quota-menu-plan,
+.quota-menu-dark .quota-refresh-button {
+    background-color: rgba(255, 255, 255, 0.10);
+}
+
+.quota-menu-dark .quota-refresh-button:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+}
+
+.quota-menu-dark .quota-menu-error {
+    color: #e57373;
+}
+
+.quota-menu-dark .quota-menu-resets-text {
+    color: #5cd69d;
 }

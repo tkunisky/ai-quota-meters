@@ -1,6 +1,6 @@
-/* AI Quota Meters — GNOME Shell 3.36 extension
+/* AI Quota Meters — shared GNOME Shell and Cinnamon panel display
  *
- * Shows monochrome logos for Claude, OpenAI, and Gemini in the Ubuntu top bar,
+ * Shows monochrome logos for Claude, OpenAI, and Gemini in the panel,
  * each followed by full-height glued vertical quota bars ordered by decreasing
  * time span and increasing specificity (e.g. 1w > 1w Fable > 1d > 5h).
  * Hovering shows a focused tooltip; clicking opens a detailed breakdown menu.
@@ -8,15 +8,11 @@
 
 'use strict';
 
-const { Clutter, Gio, GLib, GObject, St } = imports.gi;
+const { Clutter, Gio, GLib, St } = imports.gi;
 const ByteArray = imports.byteArray;
 
 const Main = imports.ui.main;
-const PanelMenu = imports.ui.panelMenu;
 const PopupMenu = imports.ui.popupMenu;
-const ExtensionUtils = imports.misc.extensionUtils;
-
-const Me = ExtensionUtils.getCurrentExtension();
 
 const REFRESH_INTERVAL_SEC = 300;   // Probe CLIs every 5 minutes
 const TICK_INTERVAL_SEC = 60;       // Update relative times / staleness every minute
@@ -130,24 +126,13 @@ function cacheFilePath() {
     return GLib.build_filenamev([cacheRoot, 'quota-meters', 'snapshot.json']);
 }
 
-function iconForFile(filename) {
-    const file = Me.dir.get_child('icons').get_child(filename);
-    return new Gio.FileIcon({ file });
-}
-
-function fetcherScriptPath() {
-    const inside = Me.dir.get_child('quota_fetch.py');
-    if (inside.query_exists(null))
-        return inside.get_path();
-    const fallback = Me.dir.get_parent().get_child('quota_fetch.py');
-    return fallback.get_path();
-}
-
-var QuotaMetersIndicator = GObject.registerClass(
-class QuotaMetersIndicator extends PanelMenu.Button {
-    _init() {
-        super._init(0.5, 'AI Quota Meters', false);
-        this.add_style_class_name('quota-meters-button');
+// Each desktop provides a panel actor, its popup menu and a way to wrap menu content.
+var QuotaMeters = class QuotaMeters {
+    constructor(actor, menu, sharedDir, makeMenuItem) {
+        this.menu = menu;
+        this._dir = sharedDir;
+        this._makeMenuItem = makeMenuItem;
+        actor.add_style_class_name('quota-meters-button');
 
         this._destroyed = false;
         this._refreshing = false;
@@ -173,7 +158,7 @@ class QuotaMetersIndicator extends PanelMenu.Button {
             y_expand: true,
             y_align: Clutter.ActorAlign.FILL,
         });
-        this.add_child(this._panelBox);
+        actor.add_child(this._panelBox);
 
         for (const spec of SERVICES) {
             const widget = this._buildServiceWidget(spec);
@@ -190,7 +175,7 @@ class QuotaMetersIndicator extends PanelMenu.Button {
         });
         Main.uiGroup.add_child(this._tooltip);
 
-        this.menu.connect('open-state-changed', (_menu, isOpen) => {
+        this._menuSignalId = this.menu.connect('open-state-changed', (_menu, isOpen) => {
             if (isOpen) {
                 this._hideTooltipNow();
                 this._rebuildMenu();
@@ -233,6 +218,10 @@ class QuotaMetersIndicator extends PanelMenu.Button {
         );
     }
 
+    _iconForFile(filename) {
+        return new Gio.FileIcon({ file: this._dir.get_child('icons').get_child(filename) });
+    }
+
     _scale() {
         return Math.max(1, this._themeContext ? this._themeContext.scale_factor : 1);
     }
@@ -272,7 +261,7 @@ class QuotaMetersIndicator extends PanelMenu.Button {
         });
 
         const icon = new St.Icon({
-            gicon: iconForFile(spec.icon),
+            gicon: this._iconForFile(spec.icon),
             icon_size: spec.iconSize,
             style_class: 'quota-service-icon',
             y_align: Clutter.ActorAlign.CENTER,
@@ -293,7 +282,7 @@ class QuotaMetersIndicator extends PanelMenu.Button {
             y_align: Clutter.ActorAlign.CENTER,
         });
         const resetIcon = new St.Icon({
-            gicon: iconForFile('reset.svg'),
+            gicon: this._iconForFile('reset.svg'),
             icon_size: 12,
             y_align: Clutter.ActorAlign.CENTER,
         });
@@ -460,7 +449,7 @@ class QuotaMetersIndicator extends PanelMenu.Button {
         this._refreshing = true;
         this._rebuildMenu();
 
-        const script = fetcherScriptPath();
+        const script = this._dir.get_child('quota_fetch.py').get_path();
         try {
             this._cancellable = new Gio.Cancellable();
             const proc = Gio.Subprocess.new(
@@ -576,7 +565,7 @@ class QuotaMetersIndicator extends PanelMenu.Button {
 
         const header = new St.BoxLayout({ style_class: 'quota-tip-header', y_align: Clutter.ActorAlign.CENTER });
         header.add_child(new St.Icon({
-            gicon: iconForFile(spec.icon),
+            gicon: this._iconForFile(spec.icon),
             icon_size: 14,
             y_align: Clutter.ActorAlign.CENTER,
         }));
@@ -603,7 +592,7 @@ class QuotaMetersIndicator extends PanelMenu.Button {
                 });
                 const top = new St.BoxLayout({ style_class: 'quota-tip-row-top' });
                 const col = levelColor(bar.percent);
-                const swatch = new St.Widget({
+                const swatch = new St.Bin({
                     style: `width: 7px; height: 11px; border-radius: 2px; background-color: ${col.hex};`,
                     y_align: Clutter.ActorAlign.CENTER,
                 });
@@ -633,7 +622,7 @@ class QuotaMetersIndicator extends PanelMenu.Button {
         if (tipResets > 0) {
             const resetRow = new St.BoxLayout({ style_class: 'quota-tip-resets', y_align: Clutter.ActorAlign.CENTER });
             resetRow.add_child(new St.Icon({
-                gicon: iconForFile('reset.svg'),
+                gicon: this._iconForFile('reset.svg'),
                 icon_size: 13,
                 y_align: Clutter.ActorAlign.CENTER,
             }));
@@ -738,6 +727,10 @@ class QuotaMetersIndicator extends PanelMenu.Button {
     _rebuildMenu() {
         this.menu.removeAll();
 
+        // Follow the popup's text color independently of the panel theme.
+        const actor = this.menu.actor;
+        const fg = actor.get_stage() && actor.get_theme_node().get_foreground_color();
+        const dark = fg && (fg.red + fg.green + fg.blue > 3 * 128);
         const scroll = new St.ScrollView({
             style_class: 'quota-menu-scroll',
             hscrollbar_policy: St.PolicyType.NEVER,
@@ -745,17 +738,19 @@ class QuotaMetersIndicator extends PanelMenu.Button {
             overlay_scrollbars: true,
         });
         const listBox = new St.BoxLayout({ style_class: 'quota-menu-list', vertical: true });
+        if (dark)
+            listBox.add_style_class_name('quota-menu-dark');
 
         SERVICES.forEach((spec, idx) => {
             if (idx > 0)
-                listBox.add_child(new St.Widget({ style_class: 'quota-menu-divider', x_expand: true }));
+                listBox.add_child(new St.Bin({ style_class: 'quota-menu-divider', x_expand: true }));
 
             const svc = this._serviceById[spec.id];
             const section = new St.BoxLayout({ style_class: 'quota-menu-section', vertical: true, x_expand: true });
 
             const header = new St.BoxLayout({ style_class: 'quota-menu-header', y_align: Clutter.ActorAlign.CENTER });
             header.add_child(new St.Icon({
-                gicon: iconForFile(spec.darkIcon),
+                gicon: this._iconForFile(dark ? spec.icon : spec.darkIcon),
                 icon_size: 15,
                 y_align: Clutter.ActorAlign.CENTER,
             }));
@@ -788,7 +783,7 @@ class QuotaMetersIndicator extends PanelMenu.Button {
             if (menuResets > 0) {
                 const resetRow = new St.BoxLayout({ style_class: 'quota-menu-resets', y_align: Clutter.ActorAlign.CENTER });
                 resetRow.add_child(new St.Icon({
-                    gicon: iconForFile('reset-dark.svg'),
+                    gicon: this._iconForFile(dark ? 'reset.svg' : 'reset-dark.svg'),
                     icon_size: 13,
                     y_align: Clutter.ActorAlign.CENTER,
                 }));
@@ -817,26 +812,7 @@ class QuotaMetersIndicator extends PanelMenu.Button {
                 }
             }
 
-            const tipResets = resetCountOf(svc);
-        if (tipResets > 0) {
-            const resetRow = new St.BoxLayout({ style_class: 'quota-tip-resets', y_align: Clutter.ActorAlign.CENTER });
-            resetRow.add_child(new St.Icon({
-                gicon: iconForFile('reset.svg'),
-                icon_size: 13,
-                y_align: Clutter.ActorAlign.CENTER,
-            }));
-            resetRow.add_child(new St.Label({
-                text: formatResetCount(tipResets),
-                style_class: 'quota-tip-resets-text',
-                y_align: Clutter.ActorAlign.CENTER,
-            }));
-            this._tooltip.add_child(resetRow);
-            const details = (svc.meta && Array.isArray(svc.meta.reset_details)) ? svc.meta.reset_details : [];
-            for (const line of details)
-                this._tooltip.add_child(new St.Label({ text: String(line), style_class: 'quota-tip-resets-detail' }));
-        }
-
-        if (svc && svc.error && bars.length) {
+            if (svc && svc.error && bars.length) {
                 section.add_child(new St.Label({
                     text: `Refresh error: ${svc.error}`,
                     style_class: 'quota-menu-error',
@@ -847,14 +823,13 @@ class QuotaMetersIndicator extends PanelMenu.Button {
         });
 
         scroll.add_actor(listBox);
-        const scrollItem = new PopupMenu.PopupBaseMenuItem({ reactive: false, can_focus: false });
-        scrollItem.add_child(scroll);
-        this.menu.addMenuItem(scrollItem);
+        this.menu.addMenuItem(this._makeMenuItem(scroll));
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        const footerItem = new PopupMenu.PopupBaseMenuItem({ reactive: false, can_focus: false });
         const footer = new St.BoxLayout({ style_class: 'quota-menu-footer', x_expand: true, y_align: Clutter.ActorAlign.CENTER });
+        if (dark)
+            footer.add_style_class_name('quota-menu-dark');
         let updatedText;
         if (this._refreshing) {
             updatedText = 'Refreshing quotas…';
@@ -883,12 +858,12 @@ class QuotaMetersIndicator extends PanelMenu.Button {
         });
         footer.add_child(refreshBtn);
 
-        footerItem.add_child(footer);
-        this.menu.addMenuItem(footerItem);
+        this.menu.addMenuItem(this._makeMenuItem(footer));
     }
 
     destroy() {
         this._destroyed = true;
+        this.menu.disconnect(this._menuSignalId);
         this._cancelHideTooltip();
         if (this._scaleSignalId && this._themeContext) {
             this._themeContext.disconnect(this._scaleSignalId);
@@ -922,23 +897,6 @@ class QuotaMetersIndicator extends PanelMenu.Button {
             this._tooltip.destroy();
             this._tooltip = null;
         }
-        super.destroy();
+        this._panelBox.destroy();
     }
-});
-
-let _indicator = null;
-
-function init() {
-}
-
-function enable() {
-    _indicator = new QuotaMetersIndicator();
-    Main.panel.addToStatusArea('quota-meters', _indicator, 0, 'right');
-}
-
-function disable() {
-    if (_indicator) {
-        _indicator.destroy();
-        _indicator = null;
-    }
-}
+};
