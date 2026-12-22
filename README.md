@@ -48,7 +48,8 @@ On X11, if the shell hasn't discovered the extension yet, press Alt+F2, type `r`
 - Each bar spans the full panel height. Its fill shows the remaining percentage for one quota window. Longer windows come first, with general limits before model-specific limits.
 - A dim icon and solid dark empty bar mean the CLI is missing. A temporary fetch failure keeps the last reading. Readings older than 20 minutes dim.
 - Hover over a bar for its percentage, reset time and countdown. A green arrow and count show any manual resets available.
-- Click for the full breakdown, including Antigravity's secondary pool when available, or to refresh manually.
+- Click for the full breakdown, including Antigravity's secondary pool when available, to toggle **Scan tailnet**, or to refresh manually.
+- When **Scan tailnet** is enabled (stored in `~/.config/quota-meters/config.json`), the fetcher discovers online Tailscale peers via `tailscale status --json`, probes reachable machines over non-interactive SSH, and deduplicates subscriptions by account ID and login email. Distinct subscriptions for the same provider appear as separate sets of bars separated by a faint vertical line.
 
 ## Shared code and data
 
@@ -57,8 +58,9 @@ Both desktops use [shared/indicator.js](shared/indicator.js), [shared/stylesheet
 [shared/quota_fetch.py](shared/quota_fetch.py) requires Python 3.8+ and checks the installed `claude`, `codex` and `agy` CLIs every five minutes while the meters are running. Sign in to the CLIs you use. The fetcher reads usage without requesting model completions. It saves the snapshot to `~/.cache/quota-meters/snapshot.json` by default.
 
 ```bash
-python3 quota_fetch.py          # Fetch usage and update the cache
-python3 quota_fetch.py --cached # Print the saved snapshot without contacting services
+python3 quota_fetch.py            # Fetch usage and update the cache
+python3 quota_fetch.py --tailnet  # Include distinct accounts across online Tailscale peers
+python3 quota_fetch.py --cached   # Print the saved snapshot without contacting services
 ```
 
 Run `python3 -m unittest discover -s tests` for offline checks. They use temporary settings and simulated CLI responses. The Cinnamon installer test needs the Cinnamon settings schema.

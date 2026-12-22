@@ -3,6 +3,7 @@
 
 Makes no model requests. Caches readings to ~/.cache/quota-meters/snapshot.json
 and prints a normalized JSON payload for the GNOME Shell extension and Cinnamon applet.
+Optionally scans online Tailscale peers over SSH and deduplicates distinct accounts.
 """
 
 import argparse
@@ -13,15 +14,27 @@ import os
 import re
 import shutil
 import signal
+import socket
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "quota-meters"
 DEFAULT_CACHE = CACHE_DIR / "snapshot.json"
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "quota-meters"
+DEFAULT_CONFIG = CONFIG_DIR / "config.json"
 
 SESSION_VARIABLES = ("CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "CODEX_THREAD_ID")
+REMOTE_STALE_DROP_SEC = 24 * 3600
+TAILNET_SSH_CONNECT_TIMEOUT = 5
+TAILNET_PEER_TIMEOUT = 75
+MOBILE_OSES = frozenset(("ios", "android", "tvos"))
+
+REMOTE_PYTHON_CMD = (
+    "sh -c 'for p in python3 /usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3; "
+    'do command -v "$p" >/dev/null 2>&1 && exec "$p" - --local-only --no-cache; done; exit 127\''
+)
 
 # Matches Claude Code /usage lines such as:
 # "Current week (all models): 50% used · day 3 of 7 · resets Jan 15, 4pm (UTC)"
@@ -58,7 +71,18 @@ def _build_env():
         other_bins = [b for b in node_bins if b not in codex_bins]
         extra_dirs.extend(codex_bins + other_bins)
 
-    for candidate in (home / ".local" / "bin", home / "bin", Path("/usr/local/bin")):
+    for candidate in (
+        home / ".local" / "bin",
+        home / "bin",
+        Path("/usr/local/bin"),
+        Path("/opt/homebrew/bin"),
+        home / ".npm-global" / "bin",
+        home / ".bun" / "bin",
+        home / ".volta" / "bin",
+        home / ".claude" / "local",
+        home / ".gemini" / "antigravity-cli" / "bin",
+        home / ".local" / "share" / "gme-eval" / "bin",
+    ):
         if candidate.is_dir():
             extra_dirs.append(candidate)
 
@@ -224,25 +248,113 @@ def _json_in(out):
         return {}
 
 
+def _clean_id(value):
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip().lower()
+    return text or None
+
+
+def _clean_email(value):
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip().lower()
+    return text if "@" in text else None
+
+
+def _build_account_info(sid, acct_id=None, user_id=None, email=None, workspace=None):
+    acct_id = _clean_id(acct_id)
+    user_id = _clean_id(user_id)
+    email = _clean_email(email)
+    workspace = str(workspace).strip() if workspace and not isinstance(workspace, bool) else None
+    if not (acct_id or user_id or email or workspace):
+        return None
+
+    if acct_id and email:
+        key = f"{sid}:{acct_id}:{email}"
+    elif acct_id and user_id:
+        key = f"{sid}:{acct_id}:{user_id}"
+    elif acct_id:
+        key = f"{sid}:id:{acct_id}"
+    elif email:
+        key = f"{sid}:email:{email}"
+    elif user_id:
+        key = f"{sid}:user:{user_id}"
+    else:
+        key = None
+
+    label = email or workspace or (acct_id[:8] if acct_id else None) or (user_id[:12] if user_id else None)
+    info = {}
+    if key:
+        info["key"] = key
+    if acct_id:
+        info["id"] = acct_id
+    if user_id:
+        info["user_id"] = user_id
+    if email:
+        info["email"] = email
+    if workspace:
+        info["workspace"] = workspace
+    if label:
+        info["label"] = label
+    return info
+
+
+def _same_account(a, b):
+    """Return True iff two account identity dicts unambiguously refer to the same subscription."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    id_a, id_b = a.get("id"), b.get("id")
+    email_a, email_b = a.get("email"), b.get("email")
+    uid_a, uid_b = a.get("user_id"), b.get("user_id")
+
+    if id_a and id_b and id_a != id_b:
+        return False
+    if email_a and email_b and email_a != email_b:
+        return False
+    if uid_a and uid_b and uid_a != uid_b:
+        return False
+
+    if id_a and id_b and id_a == id_b:
+        return True
+    if email_a and email_b and email_a == email_b:
+        return True
+    if uid_a and uid_b and uid_a == uid_b:
+        return True
+    return False
+
+
+def _merge_account_info(sid, a, b):
+    a = a if isinstance(a, dict) else {}
+    b = b if isinstance(b, dict) else {}
+    return _build_account_info(
+        sid,
+        acct_id=a.get("id") or b.get("id"),
+        user_id=a.get("user_id") or b.get("user_id"),
+        email=a.get("email") or b.get("email"),
+        workspace=a.get("workspace") or b.get("workspace"),
+    )
+
+
 _ACTIVE_PROCS = set()
 
 
-async def _run_command(command, cwd, env, timeout=60):
+async def _run_command(command, cwd, env, timeout=60, stdin_bytes=None, capture_stderr=False):
     try:
         proc = await asyncio.create_subprocess_exec(
             *command,
             cwd=cwd,
             env=env,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE if capture_stderr else asyncio.subprocess.DEVNULL,
             start_new_session=True,
         )
     except OSError:
-        return b""
+        return (b"", b"", -1) if capture_stderr else b""
     _ACTIVE_PROCS.add(proc.pid)
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        out, err = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout)
     except (asyncio.TimeoutError, asyncio.CancelledError):
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -251,9 +363,11 @@ async def _run_command(command, cwd, env, timeout=60):
         await proc.wait()
         if isinstance(sys.exc_info()[1], asyncio.CancelledError):
             raise
-        return b""
+        return (b"", b"timeout", -1) if capture_stderr else b""
     finally:
         _ACTIVE_PROCS.discard(proc.pid)
+    if capture_stderr:
+        return out, err or b"", proc.returncode
     return out
 
 
@@ -306,6 +420,17 @@ def _format_claude_plan(auth_payload, result_text):
     return None
 
 
+def _extract_claude_account(auth_payload):
+    if not isinstance(auth_payload, dict) or auth_payload.get("loggedIn") is False:
+        return None
+    email = _clean_email(auth_payload.get("email"))
+    org_id = _clean_id(auth_payload.get("orgId") or auth_payload.get("storedLoginOrganizationUuid"))
+    org_name = str(auth_payload.get("orgName") or "").strip() or None
+    if org_name and email and org_name.lower() == f"{email}'s organization":
+        org_name = None
+    return _build_account_info("claude", acct_id=org_id, email=email, workspace=org_name)
+
+
 def _find_cli(name, env):
     binary = shutil.which(name, path=env["PATH"])
     if not binary:
@@ -329,6 +454,9 @@ async def _probe_claude(cwd, env):
     plan = _format_claude_plan(auth_payload, result_text)
     if plan:
         meta["plan"] = plan
+    account = _extract_claude_account(auth_payload)
+    if account:
+        meta["_account"] = account
     usage_obj = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
     for source in (payload, usage_obj):
         for key in ("reset_credits", "resets_available", "usage_resets", "rateLimitResetCredits"):
@@ -372,25 +500,43 @@ async def _probe_codex(cwd, env):
             {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "quota-meters", "version": "1"}}},
             {"method": "initialized"},
             {"id": 2, "method": "account/rateLimits/read", "params": {}},
+            {"id": 3, "method": "account/read", "params": {}},
         ):
             proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
         await proc.stdin.drain()
-        while True:
-            line = await proc.stdout.readline()
+        rl_result = None
+        acct_result = None
+        got_rl = False
+        got_acct = False
+        while not (got_rl and got_acct):
+            try:
+                if got_rl:
+                    # Wait briefly for account/read in case an older codex ignores it.
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=2.0)
+                else:
+                    line = await proc.stdout.readline()
+            except asyncio.TimeoutError:
+                break
             if not line:
-                return {}
+                break
             try:
                 message = json.loads(line)
             except ValueError:
                 continue
-            if message.get("id") == 2:
-                return message.get("result") or {}
+            mid = message.get("id")
+            if mid == 2:
+                rl_result = message.get("result") or {}
+                got_rl = True
+            elif mid == 3:
+                acct_result = message.get("result") or {}
+                got_acct = True
+        return rl_result or {}, acct_result or {}
 
     _ACTIVE_PROCS.add(proc.pid)
     try:
-        result = await asyncio.wait_for(_exchange(), timeout=30)
+        result, acct_result = await asyncio.wait_for(_exchange(), timeout=30)
     except (asyncio.TimeoutError, OSError):
-        result = {}
+        result, acct_result = {}, {}
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -433,6 +579,18 @@ async def _probe_codex(cwd, env):
     rc, rdetails = _extract_reset_info(result.get("rateLimitResetCredits"))
     if rc > 0:
         _record_resets(meta, rc, rdetails)
+
+    acct_obj = acct_result.get("account") if isinstance(acct_result.get("account"), dict) else {}
+    routing = acct_result.get("workspaceRouting") if isinstance(acct_result.get("workspaceRouting"), dict) else {}
+    account = _build_account_info(
+        "openai",
+        acct_id=routing.get("chatgptAccountId") or result.get("accountId"),
+        user_id=acct_result.get("userId"),
+        email=acct_obj.get("email"),
+        workspace=acct_obj.get("workspaceName"),
+    )
+    if account:
+        meta["_account"] = account
     return windows, resets, meta, None
 
 
@@ -456,11 +614,41 @@ def _antigravity_family(report, family):
     return windows, resets, desc
 
 
+def _parse_agy_login_status(text):
+    text = (text or "").strip()
+    if not text:
+        return None, None
+    m = re.search(r"signed\s+in\s+as\s+([^\s()]+)", text, re.IGNORECASE)
+    if m:
+        ident = m.group(1).rstrip(".,;:")
+        if "@" in ident:
+            return _clean_email(ident), None
+        return None, _clean_id(ident)
+    m_email = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text)
+    if m_email:
+        return _clean_email(m_email.group(0)), None
+    return None, None
+
+
 async def _probe_gemini(cwd, env):
     binary = _find_cli("agy", env)
-    out = await _run_command([binary, "usage", "--output-format", "json"], cwd, env, timeout=60)
+    out, status_out = await asyncio.gather(
+        _run_command([binary, "usage", "--output-format", "json"], cwd, env, timeout=60),
+        _run_command([binary, "login", "--status"], cwd, env, timeout=15),
+    )
     report = _json_in(out)
     windows, resets, _ = _antigravity_family(report, "Gemini")
+    # If the user signed into agy over SSH, its OAuth token lives in file storage
+    # rather than the desktop keyring; retry with SSH_CONNECTION set to read it.
+    if not windows and "SSH_CONNECTION" not in env and "SSH_CLIENT" not in env:
+        file_env = dict(env)
+        file_env["SSH_CONNECTION"] = "1"
+        out, status_out = await asyncio.gather(
+            _run_command([binary, "usage", "--output-format", "json"], cwd, file_env, timeout=60),
+            _run_command([binary, "login", "--status"], cwd, file_env, timeout=15),
+        )
+        report = _json_in(out)
+        windows, resets, _ = _antigravity_family(report, "Gemini")
     if not windows:
         return None, None, None, "no reading from agy usage"
     meta = {}
@@ -470,6 +658,20 @@ async def _probe_gemini(cwd, env):
         if isinstance(val, str) and val.strip():
             meta["plan"] = val.strip()
             break
+    email, user_id = _parse_agy_login_status(status_out.decode("utf-8", errors="replace"))
+    acct_id = None
+    for field in ("account_id", "accountId", "org_id", "orgId"):
+        if cmd_data.get(field):
+            acct_id = cmd_data.get(field)
+            break
+    if not email:
+        email = _clean_email(cmd_data.get("email"))
+    if not user_id:
+        user_id = _clean_id(cmd_data.get("user_id") or cmd_data.get("userId"))
+    account = _build_account_info("gemini", acct_id=acct_id, user_id=user_id, email=email)
+    if account:
+        meta["_account"] = account
+
     gemini_groups = [
         g for g in (cmd_data.get("groups") or [])
         if isinstance(g, dict) and "Gemini" in str(g.get("name", ""))
@@ -496,8 +698,178 @@ SERVICE_SPECS = (
 )
 
 
-async def probe_all(cwd):
-    env = _build_env()
+def _local_hostname():
+    return (socket.gethostname() or "localhost").split(".")[0]
+
+
+def _tailscale_short_name(node):
+    if not isinstance(node, dict):
+        return None
+    dns_name = str(node.get("DNSName") or "").rstrip(".")
+    if dns_name:
+        return dns_name.split(".")[0]
+    host_name = str(node.get("HostName") or "").strip()
+    return host_name or None
+
+
+def _find_tailscale(env):
+    binary = shutil.which("tailscale", path=env["PATH"])
+    if binary:
+        return binary
+    mac_bin = Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+    if mac_bin.is_file() and os.access(mac_bin, os.X_OK):
+        return str(mac_bin)
+    return None
+
+
+async def _discover_tailnet(env):
+    """Return (local_host, online_peers, offline_hosts, known_hosts, error)."""
+    fallback_host = _local_hostname()
+    ts_bin = _find_tailscale(env)
+    if not ts_bin:
+        return fallback_host, [], set(), {fallback_host}, "tailscale CLI not found"
+
+    out, err, rc = await _run_command(
+        [ts_bin, "status", "--json"],
+        str(Path.home()),
+        env,
+        timeout=5,
+        capture_stderr=True,
+    )
+    if rc != 0 or not out:
+        msg = (err.decode("utf-8", errors="replace").strip().splitlines() or ["tailscale status failed"])[0]
+        return fallback_host, [], set(), {fallback_host}, msg
+
+    data = _json_in(out)
+    if not data:
+        return fallback_host, [], set(), {fallback_host}, "invalid tailscale status JSON"
+    if data.get("BackendState") != "Running":
+        state = data.get("BackendState") or "stopped"
+        return fallback_host, [], set(), {fallback_host}, f"Tailscale is {state}"
+
+    self_info = data.get("Self") or {}
+    local_host = _tailscale_short_name(self_info) or fallback_host
+    self_id = self_info.get("ID")
+    magic_dns = bool((data.get("CurrentTailnet") or {}).get("MagicDNSEnabled"))
+
+    known_hosts = {local_host}
+    online_peers = []
+    offline_hosts = set()
+    seen_hosts = {local_host.lower()}
+
+    for peer in (data.get("Peer") or {}).values():
+        if not isinstance(peer, dict):
+            continue
+        if self_id and peer.get("ID") == self_id:
+            continue
+        if peer.get("ShareeNode"):
+            continue
+        host = _tailscale_short_name(peer)
+        if not host or host.lower() in seen_hosts:
+            continue
+        seen_hosts.add(host.lower())
+        known_hosts.add(host)
+
+        os_name = str(peer.get("OS") or "").strip().lower()
+        if os_name in MOBILE_OSES:
+            continue
+        if not peer.get("Online"):
+            offline_hosts.add(host)
+            continue
+
+        dns_name = str(peer.get("DNSName") or "").rstrip(".")
+        ips = [ip for ip in (peer.get("TailscaleIPs") or []) if isinstance(ip, str) and ip]
+        ipv4 = next((ip for ip in ips if ":" not in ip), None)
+        primary_target = host if (magic_dns and dns_name) else (dns_name or ipv4 or host)
+        fallback_target = None
+        if ipv4 and ipv4 != primary_target:
+            fallback_target = ipv4
+        elif dns_name and dns_name != primary_target:
+            fallback_target = dns_name
+
+        online_peers.append(
+            {
+                "host": host,
+                "target": primary_target,
+                "fallback_target": fallback_target,
+            }
+        )
+
+    online_peers.sort(key=lambda p: p["host"].lower())
+    return local_host, online_peers, offline_hosts, known_hosts, None
+
+
+def _short_ssh_error(stderr_text, returncode):
+    low = (stderr_text or "").lower()
+    if "connection refused" in low:
+        return "connection refused"
+    if "permission denied" in low:
+        return "permission denied"
+    if "timed out" in low or "timeout" in low:
+        return "connection timed out"
+    if "could not resolve" in low:
+        return "could not resolve host"
+    if "host key verification failed" in low:
+        return "host key verification failed"
+    if returncode == 127:
+        return "python3 not found"
+    lines = [ln.strip() for ln in (stderr_text or "").splitlines() if ln.strip()]
+    if lines:
+        return lines[-1][:120]
+    return f"ssh exited {returncode}"
+
+
+async def _probe_remote_peer(peer, script_bytes, env):
+    ssh_bin = shutil.which("ssh", path=env["PATH"])
+    if not ssh_bin:
+        return {"host": peer["host"], "ok": False, "error": "ssh not found"}
+
+    targets = [peer["target"]]
+    if peer.get("fallback_target"):
+        targets.append(peer["fallback_target"])
+
+    last_err = "ssh failed"
+    for idx, target in enumerate(targets):
+        cmd = [
+            ssh_bin,
+            "-o", "BatchMode=yes",
+            "-o", f"ConnectTimeout={TAILNET_SSH_CONNECT_TIMEOUT}",
+            "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=2",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "LogLevel=ERROR",
+            "-T",
+            target,
+            REMOTE_PYTHON_CMD,
+        ]
+        out, err, rc = await _run_command(
+            cmd,
+            str(Path.home()),
+            env,
+            timeout=TAILNET_PEER_TIMEOUT,
+            stdin_bytes=script_bytes,
+            capture_stderr=True,
+        )
+        stderr_text = err.decode("utf-8", errors="replace")
+        if rc == 0 and out:
+            payload = _json_in(out)
+            services = payload.get("services")
+            if isinstance(services, list):
+                by_id = {s["id"]: s for s in services if isinstance(s, dict) and s.get("id")}
+                return {"host": peer["host"], "ok": True, "services": by_id}
+            last_err = "invalid remote payload"
+            break
+        last_err = _short_ssh_error(stderr_text, rc)
+        # Only fall back to IP/FQDN on name resolution failure.
+        if idx == 0 and "could not resolve" in stderr_text.lower() and len(targets) > 1:
+            continue
+        break
+
+    return {"host": peer["host"], "ok": False, "error": last_err}
+
+
+async def probe_all(cwd, env=None):
+    env = env if env is not None else _build_env()
     tasks = [probe_fn(cwd, env) for _, _, _, probe_fn in SERVICE_SPECS]
     outcomes = await asyncio.gather(*tasks, return_exceptions=True)
     now = time.time()
@@ -526,6 +898,11 @@ async def probe_all(cwd):
                 "attempt": iso_local(now),
             }
             continue
+        account = None
+        clean_meta = None
+        if isinstance(meta, dict):
+            clean_meta = dict(meta)
+            account = clean_meta.pop("_account", None)
         entry = {
             "id": sid,
             "name": name,
@@ -535,10 +912,23 @@ async def probe_all(cwd):
             "read_epoch": now,
             "error": None,
         }
-        if meta:
-            entry["meta"] = meta
+        if account:
+            entry["account"] = account
+        if clean_meta:
+            entry["meta"] = clean_meta
         results[sid] = entry
     return results
+
+
+def read_config(config_path=DEFAULT_CONFIG):
+    defaults = {"tailnet_scan": False}
+    try:
+        data = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            defaults["tailnet_scan"] = bool(data.get("tailnet_scan", False))
+    except (OSError, ValueError):
+        pass
+    return defaults
 
 
 def read_cache(cache_path):
@@ -549,46 +939,370 @@ def read_cache(cache_path):
         return None
 
 
-def refresh_and_save(cache_path):
+def _account_from_reading(sid, reading, host, is_local):
+    account = reading.get("account") if isinstance(reading.get("account"), dict) else None
+    key = (account or {}).get("key") or f"{sid}:host:{host.lower()}"
+    entry = {
+        "key": key,
+        "hosts": [host],
+        "primary_host": host,
+        "is_local": bool(is_local),
+        "bars": list(reading.get("bars") or []),
+        "read": reading.get("read"),
+        "read_epoch": reading.get("read_epoch"),
+        "error": reading.get("error"),
+    }
+    if account:
+        entry["account"] = dict(account)
+    if reading.get("meta"):
+        entry["meta"] = dict(reading["meta"])
+    if reading.get("attempt"):
+        entry["attempt"] = reading["attempt"]
+    if reading.get("attempt_epoch"):
+        entry["attempt_epoch"] = reading["attempt_epoch"]
+    return entry
+
+
+def _previous_accounts_for_service(prev_entry, local_host):
+    if not isinstance(prev_entry, dict):
+        return []
+    raw_accounts = prev_entry.get("accounts")
+    if isinstance(raw_accounts, list) and raw_accounts:
+        out = []
+        for item in raw_accounts:
+            if not isinstance(item, dict) or not item.get("bars"):
+                continue
+            copied = dict(item)
+            hosts = [str(h) for h in (item.get("hosts") or []) if h]
+            if not hosts:
+                hosts = [item.get("primary_host") or local_host]
+            copied["hosts"] = hosts
+            copied["primary_host"] = item.get("primary_host") or hosts[0]
+            copied["is_local"] = bool(item.get("is_local", copied["primary_host"] == local_host))
+            out.append(copied)
+        return out
+    if prev_entry.get("bars"):
+        return [_account_from_reading(prev_entry.get("id", ""), prev_entry, local_host, is_local=True)]
+    return []
+
+
+def _dedupe_accounts(sid, candidates):
+    """Merge duplicate accounts across hosts while preserving local preference."""
+    distinct = []
+    for cand in candidates:
+        matched = None
+        for existing in distinct:
+            if _same_account(existing.get("account"), cand.get("account")):
+                matched = existing
+                break
+            if (
+                not existing.get("account")
+                and not cand.get("account")
+                and existing.get("primary_host") == cand.get("primary_host")
+            ):
+                matched = existing
+                break
+
+        if matched is None:
+            copied = dict(cand)
+            copied["hosts"] = list(dict.fromkeys(cand.get("hosts") or [cand["primary_host"]]))
+            distinct.append(copied)
+            continue
+
+        # Merge host lists with local host first.
+        hosts = list(matched.get("hosts") or [])
+        for h in (cand.get("hosts") or [cand["primary_host"]]):
+            if h not in hosts:
+                hosts.append(h)
+        if cand.get("is_local") and not matched.get("is_local"):
+            matched["is_local"] = True
+            local_h = cand["primary_host"]
+            hosts = [local_h] + [h for h in hosts if h != local_h]
+            matched["primary_host"] = local_h
+        matched["hosts"] = hosts
+
+        merged_acct = _merge_account_info(sid, matched.get("account"), cand.get("account"))
+        if merged_acct:
+            matched["account"] = merged_acct
+            if merged_acct.get("key"):
+                matched["key"] = merged_acct["key"]
+
+        # Upgrade a carried-over errored reading if the duplicate host returned a fresh reading.
+        matched_has_err = bool(matched.get("error"))
+        cand_has_err = bool(cand.get("error"))
+        if matched_has_err and not cand_has_err and cand.get("bars"):
+            matched["bars"] = list(cand["bars"])
+            matched["read"] = cand.get("read")
+            matched["read_epoch"] = cand.get("read_epoch")
+            matched["error"] = None
+            matched.pop("attempt", None)
+            matched.pop("attempt_epoch", None)
+            if cand.get("meta"):
+                matched["meta"] = dict(cand["meta"])
+
+    distinct.sort(
+        key=lambda a: (
+            not bool(a.get("is_local")),
+            str(a.get("primary_host") or "").lower(),
+            str((a.get("account") or {}).get("label") or "").lower(),
+            str(a.get("key") or "").lower(),
+        )
+    )
+    return distinct
+
+
+def _merge_service_accounts(
+    sid,
+    name,
+    harness,
+    local_host,
+    local_reading,
+    peer_results,
+    offline_hosts,
+    known_hosts,
+    prev_entry,
+    tailnet_enabled,
+    now,
+):
+    prev_accounts = _previous_accounts_for_service(prev_entry, local_host)
+    candidates = []
+
+    # 1. Local host
+    if local_reading and local_reading.get("bars"):
+        candidates.append(_account_from_reading(sid, local_reading, local_host, is_local=True))
+    elif local_reading and not local_reading.get("cli_missing"):
+        prev_local = next((a for a in prev_accounts if a.get("is_local")), None)
+        if prev_local and prev_local.get("bars"):
+            kept = dict(prev_local)
+            kept["hosts"] = [local_host]
+            kept["primary_host"] = local_host
+            kept["is_local"] = True
+            if local_reading.get("error"):
+                kept["error"] = local_reading["error"]
+                kept["attempt"] = local_reading.get("attempt")
+                kept["attempt_epoch"] = local_reading.get("attempt_epoch")
+            candidates.append(kept)
+
+    # 2. Reachable remote peers (when tailnet scanning is enabled)
+    reachable_hosts = set()
+    unreachable_errors = {h: "offline" for h in offline_hosts}
+    if tailnet_enabled:
+        for pr in peer_results:
+            host = pr["host"]
+            if pr.get("ok"):
+                reachable_hosts.add(host)
+                reading = (pr.get("services") or {}).get(sid)
+                if reading and reading.get("bars"):
+                    candidates.append(_account_from_reading(sid, reading, host, is_local=False))
+                elif reading and not reading.get("cli_missing"):
+                    prev_peer = next(
+                        (a for a in prev_accounts if not a.get("is_local") and host in (a.get("hosts") or [])),
+                        None,
+                    )
+                    if prev_peer and prev_peer.get("bars"):
+                        kept = dict(prev_peer)
+                        kept["hosts"] = [host]
+                        kept["primary_host"] = host
+                        kept["is_local"] = False
+                        kept["error"] = f"{host}: {reading.get('error') or 'refresh failed'}"
+                        kept["attempt"] = iso_local(now)
+                        kept["attempt_epoch"] = now
+                        candidates.append(kept)
+            else:
+                unreachable_errors[host] = pr.get("error") or "unreachable"
+
+        # 3. Preserve recently cached remote-only accounts whose peers are temporarily offline/unreachable
+        for prev in prev_accounts:
+            if prev.get("is_local") or not prev.get("bars"):
+                continue
+            prev_hosts = [h for h in (prev.get("hosts") or []) if h != local_host]
+            # If any host that owned this account was reached this cycle, trust its fresh report.
+            if any(h in reachable_hosts for h in prev_hosts):
+                continue
+            # Drop peers removed from the tailnet or stale past REMOTE_STALE_DROP_SEC.
+            still_known = [h for h in prev_hosts if h in known_hosts]
+            if not still_known:
+                continue
+            read_epoch = prev.get("read_epoch") or 0
+            if read_epoch and (now - read_epoch) > REMOTE_STALE_DROP_SEC:
+                continue
+            kept = dict(prev)
+            kept["hosts"] = still_known
+            kept["primary_host"] = still_known[0]
+            kept["is_local"] = False
+            reason = unreachable_errors.get(still_known[0], "unreachable")
+            kept["error"] = f"{still_known[0]}: {reason}"
+            kept["attempt"] = iso_local(now)
+            kept["attempt_epoch"] = now
+            candidates.append(kept)
+
+    distinct = _dedupe_accounts(sid, candidates)
+
+    if distinct:
+        primary = distinct[0]
+        read_epochs = [a["read_epoch"] for a in distinct if a.get("read_epoch")]
+        latest_read = max(read_epochs) if read_epochs else primary.get("read_epoch")
+        merged = {
+            "id": sid,
+            "name": name,
+            "harness": harness,
+            "bars": list(primary["bars"]),
+            "read": iso_local(latest_read) if latest_read else primary.get("read"),
+            "read_epoch": latest_read,
+            "error": primary.get("error"),
+            "accounts": distinct,
+        }
+        if primary.get("account"):
+            merged["account"] = dict(primary["account"])
+        if primary.get("meta"):
+            merged["meta"] = dict(primary["meta"])
+        if primary.get("attempt"):
+            merged["attempt"] = primary["attempt"]
+        if primary.get("attempt_epoch"):
+            merged["attempt_epoch"] = primary["attempt_epoch"]
+        return merged
+
+    if local_reading:
+        empty = dict(local_reading)
+        empty["accounts"] = []
+        return empty
+
+    return {
+        "id": sid,
+        "name": name,
+        "harness": harness,
+        "bars": [],
+        "accounts": [],
+        "error": "unavailable",
+    }
+
+
+async def _collect_all(cwd, tailnet_enabled):
+    env = _build_env()
+    local_host = _local_hostname()
+    if not tailnet_enabled:
+        fresh_local = await probe_all(cwd, env=env)
+        return local_host, fresh_local, [], set(), {local_host}, None
+
+    local_task = asyncio.create_task(probe_all(cwd, env=env))
+    ts_host, online_peers, offline_hosts, known_hosts, ts_error = await _discover_tailnet(env)
+    local_host = ts_host or local_host
+
+    peer_results = []
+    if online_peers and not ts_error:
+        script_bytes = Path(__file__).read_bytes()
+        peer_tasks = [_probe_remote_peer(peer, script_bytes, env) for peer in online_peers]
+        peer_results = list(await asyncio.gather(*peer_tasks))
+
+    fresh_local = await local_task
+    return local_host, fresh_local, peer_results, offline_hosts, known_hosts, ts_error
+
+
+def _assemble_payload(
+    local_host,
+    fresh_local,
+    peer_results,
+    offline_hosts,
+    known_hosts,
+    ts_error,
+    old_cache,
+    tailnet_enabled,
+):
+    old_services = {
+        s["id"]: s for s in ((old_cache or {}).get("services") or []) if isinstance(s, dict) and "id" in s
+    }
+    now = time.time()
+
+    merged_services = []
+    for sid, name, harness, _ in SERVICE_SPECS:
+        merged_services.append(
+            _merge_service_accounts(
+                sid=sid,
+                name=name,
+                harness=harness,
+                local_host=local_host,
+                local_reading=fresh_local.get(sid),
+                peer_results=peer_results,
+                offline_hosts=offline_hosts,
+                known_hosts=known_hosts,
+                prev_entry=old_services.get(sid),
+                tailnet_enabled=tailnet_enabled,
+                now=now,
+            )
+        )
+
+    good_epochs = [s["read_epoch"] for s in merged_services if s.get("bars") and s.get("read_epoch")]
+    last_good = max(good_epochs) if good_epochs else None
+
+    tailnet_meta = {
+        "enabled": bool(tailnet_enabled),
+        "local_host": local_host,
+    }
+    if tailnet_enabled:
+        hosts_ok = [local_host] + [pr["host"] for pr in peer_results if pr.get("ok")]
+        peers_failed = [
+            {"host": pr["host"], "error": pr.get("error") or "unreachable"}
+            for pr in peer_results
+            if not pr.get("ok")
+        ]
+        for h in sorted(offline_hosts, key=str.lower):
+            peers_failed.append({"host": h, "error": "offline"})
+        tailnet_meta["hosts_ok"] = hosts_ok
+        tailnet_meta["peers_failed"] = peers_failed
+        if ts_error:
+            tailnet_meta["error"] = ts_error
+
+    return {
+        "read": iso_local(last_good) if last_good else None,
+        "read_epoch": last_good,
+        "attempt": iso_local(now),
+        "attempt_epoch": now,
+        "tailnet": tailnet_meta,
+        "services": merged_services,
+    }
+
+
+def refresh_and_save(cache_path, tailnet_enabled=None, config_path=DEFAULT_CONFIG, write_cache=True):
+    if tailnet_enabled is None:
+        tailnet_enabled = read_config(config_path).get("tailnet_scan", False)
+
+    (
+        local_host,
+        fresh_local,
+        peer_results,
+        offline_hosts,
+        known_hosts,
+        ts_error,
+    ) = asyncio.run(_collect_all(str(Path.home()), tailnet_enabled))
+
+    if not write_cache:
+        return _assemble_payload(
+            local_host,
+            fresh_local,
+            peer_results,
+            offline_hosts,
+            known_hosts,
+            ts_error,
+            old_cache=None,
+            tailnet_enabled=tailnet_enabled,
+        )
+
     cache_path = Path(cache_path)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    fresh = asyncio.run(probe_all(str(Path.home())))
-
     lock_path = cache_path.with_suffix(".lock")
     with open(lock_path, "w", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
         old = read_cache(cache_path) or {}
-        old_services = {s["id"]: s for s in (old.get("services") or []) if isinstance(s, dict) and "id" in s}
-
-        merged_services = []
-        for sid, name, harness, _ in SERVICE_SPECS:
-            new_entry = fresh.get(sid)
-            prev_entry = old_services.get(sid)
-            # Keep previous readings for transient failures, but clear them on uninstall.
-            if new_entry and (new_entry.get("bars") or new_entry.get("cli_missing")):
-                merged_services.append(new_entry)
-            elif prev_entry and prev_entry.get("bars"):
-                kept = dict(prev_entry)
-                if new_entry and new_entry.get("error"):
-                    kept["error"] = new_entry["error"]
-                    kept["attempt"] = new_entry.get("attempt")
-                    kept["attempt_epoch"] = new_entry.get("attempt_epoch")
-                merged_services.append(kept)
-            elif new_entry:
-                merged_services.append(new_entry)
-            else:
-                merged_services.append({"id": sid, "name": name, "harness": harness, "bars": [], "error": "unavailable"})
-
-        now = time.time()
-        good_epochs = [s["read_epoch"] for s in merged_services if s.get("bars") and s.get("read_epoch")]
-        last_good = max(good_epochs) if good_epochs else None
-        payload = {
-            "read": iso_local(last_good) if last_good else None,
-            "read_epoch": last_good,
-            "attempt": iso_local(now),
-            "attempt_epoch": now,
-            "services": merged_services,
-        }
+        payload = _assemble_payload(
+            local_host,
+            fresh_local,
+            peer_results,
+            offline_hosts,
+            known_hosts,
+            ts_error,
+            old_cache=old,
+            tailnet_enabled=tailnet_enabled,
+        )
         tmp = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, cache_path)
@@ -610,6 +1324,16 @@ def main():
     parser.add_argument("--cached", action="store_true", help="Print cached snapshot without probing CLIs.")
     parser.add_argument("--max-age", type=float, default=None, help="Use cache if fresher than this many seconds.")
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="Path to cache JSON file.")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to config JSON file.")
+    parser.add_argument("--tailnet", action="store_true", help="Force scanning online Tailscale peers.")
+    parser.add_argument(
+        "--local-only",
+        "--no-tailnet",
+        dest="local_only",
+        action="store_true",
+        help="Probe only the local machine without scanning Tailscale peers.",
+    )
+    parser.add_argument("--no-cache", action="store_true", help="Do not read or write the cache file.")
     args = parser.parse_args()
 
     if args.cached:
@@ -617,13 +1341,31 @@ def main():
         print(json.dumps(data))
         return 0
 
-    if args.max_age is not None:
+    if args.local_only:
+        tailnet_enabled = False
+    elif args.tailnet:
+        tailnet_enabled = True
+    else:
+        tailnet_enabled = read_config(args.config).get("tailnet_scan", False)
+
+    if args.max_age is not None and not args.no_cache:
         cached = read_cache(args.cache)
-        if cached and cached.get("read_epoch") and (time.time() - cached["read_epoch"]) <= args.max_age:
+        cached_tailnet = bool(((cached or {}).get("tailnet") or {}).get("enabled", False))
+        if (
+            cached
+            and cached.get("read_epoch")
+            and cached_tailnet == tailnet_enabled
+            and (time.time() - cached["read_epoch"]) <= args.max_age
+        ):
             print(json.dumps(cached))
             return 0
 
-    data = refresh_and_save(args.cache)
+    data = refresh_and_save(
+        args.cache,
+        tailnet_enabled=tailnet_enabled,
+        config_path=args.config,
+        write_cache=not args.no_cache,
+    )
     print(json.dumps(data))
     return 0
 

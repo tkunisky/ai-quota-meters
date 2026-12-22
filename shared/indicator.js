@@ -3,6 +3,8 @@
  * Shows monochrome logos for Claude, OpenAI, and Gemini in the panel,
  * each followed by full-height glued vertical quota bars ordered by decreasing
  * time span and increasing specificity (e.g. 1w > 1w Fable > 1d > 5h).
+ * When tailnet scanning is enabled, distinct subscriptions for the same provider
+ * are shown as separate bar sets divided by a faint vertical line.
  * Hovering shows a focused tooltip; clicking opens a detailed breakdown menu.
  */
 
@@ -20,6 +22,7 @@ const STALE_AFTER_SEC = 20 * 60;    // Dim readings older than 20 minutes
 const CACHE_WARM_SEC = 120;         // Trigger background refresh on startup if cache older than 2m
 const BAR_WIDTH = 7;                // Logical px width of each vertical bar
 const BAR_SEP = 1;                  // Logical px dark glue hairline between adjacent bars
+const ACCOUNT_SEP = 9;              // Logical px divider slot (with faint vertical line) between accounts
 const SIDE_BORDER = 1;              // Logical px on the left and right of each service
 
 const SERVICES = [
@@ -112,8 +115,8 @@ function formatClock(epochSec) {
     }
 }
 
-function resetCountOf(svc) {
-    const raw = svc && svc.meta && svc.meta.resets_available;
+function resetCountOf(entry) {
+    const raw = entry && entry.meta && entry.meta.resets_available;
     return (typeof raw === 'number' && isFinite(raw) && raw > 0) ? Math.floor(raw) : 0;
 }
 
@@ -121,9 +124,75 @@ function formatResetCount(count) {
     return count === 1 ? '1 reset available' : `${count} resets available`;
 }
 
+function accountsOf(svc) {
+    if (!svc)
+        return [];
+    if (Array.isArray(svc.accounts) && svc.accounts.length > 0)
+        return svc.accounts;
+    if (Array.isArray(svc.bars) && svc.bars.length > 0) {
+        return [{
+            key: svc.id || 'default',
+            account: svc.account || null,
+            hosts: [],
+            primary_host: null,
+            is_local: true,
+            bars: svc.bars,
+            read: svc.read,
+            read_epoch: svc.read_epoch,
+            error: svc.error,
+            meta: svc.meta,
+        }];
+    }
+    return [];
+}
+
+function totalResetCountOf(svc) {
+    const accounts = accountsOf(svc);
+    if (!accounts.length)
+        return resetCountOf(svc);
+    let total = 0;
+    for (const acct of accounts)
+        total += resetCountOf(acct);
+    return total;
+}
+
+function accountDisplayLabel(acct) {
+    const info = acct && acct.account;
+    if (info) {
+        if (info.email)
+            return String(info.email);
+        if (info.label)
+            return String(info.label);
+        if (info.workspace)
+            return String(info.workspace);
+        if (info.id)
+            return String(info.id).slice(0, 8);
+    }
+    if (acct && acct.primary_host)
+        return String(acct.primary_host);
+    if (acct && Array.isArray(acct.hosts) && acct.hosts.length)
+        return String(acct.hosts[0]);
+    return 'Account';
+}
+
+function accountHostsLabel(acct) {
+    if (!acct)
+        return '';
+    if (Array.isArray(acct.hosts) && acct.hosts.length)
+        return acct.hosts.join(', ');
+    if (acct.primary_host)
+        return String(acct.primary_host);
+    return '';
+}
+
 function cacheFilePath() {
     const cacheRoot = GLib.get_user_cache_dir();
     return GLib.build_filenamev([cacheRoot, 'quota-meters', 'snapshot.json']);
+}
+
+function configFilePath() {
+    const configRoot = GLib.get_user_config_dir();
+    return GLib.build_filenamev([configRoot, 'quota-meters', 'config.json']);
 }
 
 // Each desktop provides a panel actor, its popup menu and a way to wrap menu content.
@@ -147,10 +216,12 @@ var QuotaMeters = class QuotaMeters {
                 this._applyData();
         });
 
-        this._data = { read: null, read_epoch: null, attempt_epoch: null, services: [] };
+        this._config = { tailnet_scan: false };
+        this._data = { read: null, read_epoch: null, attempt_epoch: null, tailnet: null, services: [] };
         this._serviceById = {};
         this._widgets = {};
         this._hoveredServiceId = null;
+        this._hoveredAccountIndex = -1;
         this._hoveredBarIndex = -1;
 
         this._panelBox = new St.BoxLayout({
@@ -182,13 +253,15 @@ var QuotaMeters = class QuotaMeters {
             }
         });
 
+        this._loadConfigSync();
         this._loadCacheSync();
         this._applyData();
         // Populate menu immediately so GNOME 3.36's PopupMenu.open() does not skip opening on isEmpty()
         this._rebuildMenu();
 
         const age = this._data.read_epoch ? (Date.now() / 1000 - this._data.read_epoch) : Infinity;
-        if (age > CACHE_WARM_SEC)
+        const cachedTailnet = Boolean(this._data.tailnet && this._data.tailnet.enabled);
+        if (age > CACHE_WARM_SEC || cachedTailnet !== Boolean(this._config.tailnet_scan))
             this._triggerRefresh();
 
         this._refreshTimerId = GLib.timeout_add_seconds(
@@ -212,7 +285,7 @@ var QuotaMeters = class QuotaMeters {
                 if (this.menu.isOpen)
                     this._rebuildMenu();
                 else if (this._tooltip.visible && this._hoveredServiceId)
-                    this._showTooltip(this._hoveredServiceId, this._hoveredBarIndex);
+                    this._showTooltip(this._hoveredServiceId, this._hoveredAccountIndex, this._hoveredBarIndex);
                 return GLib.SOURCE_CONTINUE;
             }
         );
@@ -228,21 +301,28 @@ var QuotaMeters = class QuotaMeters {
 
     _metrics() {
         const sf = this._scale();
+        const lineW = Math.max(1, Math.round(sf));
+        const rawAcctSep = Math.max(7, Math.round(ACCOUNT_SEP * sf));
+        const acctSepW = ((rawAcctSep - lineW) % 2 === 0) ? rawAcctSep : (rawAcctSep + 1);
         return {
             sf,
             barW: Math.round(BAR_WIDTH * sf),
             sepW: Math.max(1, Math.round(BAR_SEP * sf)),
+            acctSepW,
+            lineW,
             border: Math.max(1, Math.round(SIDE_BORDER * sf)),
         };
     }
 
-    _setHovered(serviceId, barIndex) {
+    _setHovered(serviceId, accountIndex, barIndex) {
         const prevService = this._hoveredServiceId;
+        const prevAcct = this._hoveredAccountIndex;
         const prevBar = this._hoveredBarIndex;
-        if (prevService === serviceId && prevBar === barIndex)
+        if (prevService === serviceId && prevAcct === accountIndex && prevBar === barIndex)
             return;
 
         this._hoveredServiceId = serviceId;
+        this._hoveredAccountIndex = accountIndex;
         this._hoveredBarIndex = barIndex;
 
         if (prevService && prevService !== serviceId && this._widgets[prevService])
@@ -305,9 +385,10 @@ var QuotaMeters = class QuotaMeters {
             if (group.hover) {
                 this._cancelHideTooltip();
                 if (!this.menu.isOpen) {
+                    const acctIdx = (this._hoveredServiceId === spec.id) ? this._hoveredAccountIndex : -1;
                     const barIdx = (this._hoveredServiceId === spec.id) ? this._hoveredBarIndex : -1;
-                    this._setHovered(spec.id, barIdx);
-                    this._showTooltip(spec.id, barIdx);
+                    this._setHovered(spec.id, acctIdx, barIdx);
+                    this._showTooltip(spec.id, acctIdx, barIdx);
                 }
             } else if (this._hoveredServiceId === spec.id) {
                 this._scheduleHideTooltip();
@@ -320,19 +401,23 @@ var QuotaMeters = class QuotaMeters {
             this._cancelHideTooltip();
             const [stageX] = event.get_coords();
             const [areaX] = area.get_transformed_position();
-            const idx = this._barIndexAt(spec.id, stageX - areaX);
-            if (this._hoveredServiceId !== spec.id || this._hoveredBarIndex !== idx) {
-                this._setHovered(spec.id, idx);
-                this._showTooltip(spec.id, idx);
+            const hit = this._barHitAt(spec.id, stageX - areaX);
+            if (
+                this._hoveredServiceId !== spec.id ||
+                this._hoveredAccountIndex !== hit.accountIndex ||
+                this._hoveredBarIndex !== hit.barIndex
+            ) {
+                this._setHovered(spec.id, hit.accountIndex, hit.barIndex);
+                this._showTooltip(spec.id, hit.accountIndex, hit.barIndex);
             }
             return Clutter.EVENT_PROPAGATE;
         });
 
         area.connect('leave-event', () => {
-            if (this._hoveredServiceId === spec.id && this._hoveredBarIndex !== -1) {
-                this._setHovered(spec.id, -1);
+            if (this._hoveredServiceId === spec.id && (this._hoveredAccountIndex !== -1 || this._hoveredBarIndex !== -1)) {
+                this._setHovered(spec.id, -1, -1);
                 if (this._tooltip.visible && !this.menu.isOpen)
-                    this._showTooltip(spec.id, -1);
+                    this._showTooltip(spec.id, -1, -1);
             }
             return Clutter.EVENT_PROPAGATE;
         });
@@ -343,17 +428,54 @@ var QuotaMeters = class QuotaMeters {
         return widget;
     }
 
-    _barIndexAt(serviceId, localX) {
-        const svc = this._serviceById[serviceId];
-        const bars = (svc && Array.isArray(svc.bars)) ? svc.bars : [];
-        if (!bars.length)
-            return -1;
+    _barLayout(serviceId) {
         const m = this._metrics();
-        const rel = localX - m.border;
-        if (rel < 0)
-            return -1;
-        const idx = Math.floor(rel / (m.barW + m.sepW));
-        return (idx >= 0 && idx < bars.length) ? idx : -1;
+        const svc = this._serviceById[serviceId];
+        const accounts = accountsOf(svc);
+        const groups = [];
+        const dividers = [];
+        let x = m.border;
+
+        if (!accounts.length) {
+            return { m, width: m.border * 2 + m.barW, groups, dividers };
+        }
+
+        for (let ai = 0; ai < accounts.length; ai++) {
+            const acct = accounts[ai];
+            const bars = Array.isArray(acct.bars) ? acct.bars : [];
+            const count = Math.max(1, bars.length);
+            if (ai > 0) {
+                dividers.push({ x, w: m.acctSepW });
+                x += m.acctSepW;
+            }
+            const groupX = x;
+            const barRects = [];
+            for (let bi = 0; bi < bars.length; bi++) {
+                const bx = groupX + bi * (m.barW + m.sepW);
+                barRects.push({ x: bx, w: m.barW, bar: bars[bi], barIndex: bi });
+            }
+            const groupW = count * m.barW + Math.max(0, count - 1) * m.sepW;
+            groups.push({ accountIndex: ai, acct, x: groupX, w: groupW, bars: barRects });
+            x += groupW;
+        }
+        return { m, width: x + m.border, groups, dividers };
+    }
+
+    _barHitAt(serviceId, localX) {
+        const layout = this._barLayout(serviceId);
+        const m = layout.m;
+        for (const grp of layout.groups) {
+            if (localX >= grp.x && localX < grp.x + grp.w) {
+                for (let bi = 0; bi < grp.bars.length; bi++) {
+                    const br = grp.bars[bi];
+                    const right = (bi < grp.bars.length - 1) ? (br.x + br.w + m.sepW) : (br.x + br.w);
+                    if (localX >= br.x && localX < right)
+                        return { accountIndex: grp.accountIndex, barIndex: br.barIndex };
+                }
+                return { accountIndex: grp.accountIndex, barIndex: -1 };
+            }
+        }
+        return { accountIndex: -1, barIndex: -1 };
     }
 
     _drawBars(drawingArea, serviceId) {
@@ -363,61 +485,92 @@ var QuotaMeters = class QuotaMeters {
             if (width <= 0 || height <= 0)
                 return;
 
-            const m = this._metrics();
+            const layout = this._barLayout(serviceId);
+            const m = layout.m;
             const svc = this._serviceById[serviceId];
-            const bars = (svc && Array.isArray(svc.bars)) ? svc.bars : [];
             const isHoveredService = this._hoveredServiceId === serviceId;
             const innerW = Math.max(1, width - m.border * 2);
 
-            // A missing CLI gets one empty dark track, with the usual sides and icon.
-            const missing = svc && svc.cli_missing;
-            if (missing)
-                cr.setSourceRGBA(0.06, 0.06, 0.06, 1.0);
-            else
-                cr.setSourceRGBA(1.0, 1.0, 1.0, 0.13);
-            cr.rectangle(m.border, 0, innerW, height);
-            cr.fill();
-
-            if (!bars.length && !missing) {
-                cr.setSourceRGBA(1.0, 1.0, 1.0, 0.22);
-                const ph = Math.max(2, Math.round(height * 0.25));
-                cr.rectangle(m.border, height - ph, innerW, ph);
+            if (!layout.groups.length) {
+                // A missing CLI gets one empty dark track, with the usual sides and icon.
+                const missing = svc && svc.cli_missing;
+                if (missing)
+                    cr.setSourceRGBA(0.06, 0.06, 0.06, 1.0);
+                else
+                    cr.setSourceRGBA(1.0, 1.0, 1.0, 0.13);
+                cr.rectangle(m.border, 0, innerW, height);
                 cr.fill();
+
+                if (!missing) {
+                    cr.setSourceRGBA(1.0, 1.0, 1.0, 0.22);
+                    const ph = Math.max(2, Math.round(height * 0.25));
+                    cr.rectangle(m.border, height - ph, innerW, ph);
+                    cr.fill();
+                }
             } else {
-                const count = bars.length;
-                for (let i = 0; i < count; i++) {
-                    const bar = bars[i];
-                    const bx = m.border + i * (m.barW + m.sepW);
-                    const pct = clamp(Number(bar.percent) || 0, 0, 100);
-                    const col = levelColor(pct);
+                const now = Date.now() / 1000;
+                const allStale = layout.groups.every(
+                    g => !g.acct.read_epoch || (now - g.acct.read_epoch) > STALE_AFTER_SEC
+                );
 
-                    if (pct > 0) {
-                        const minFill = Math.max(2, Math.round(2 * m.sf));
-                        const fillH = Math.max(minFill, Math.round((pct / 100) * height));
-                        const by = height - fillH;
-                        cr.setSourceRGBA(col.r, col.g, col.b, 0.96);
-                        cr.rectangle(bx, by, m.barW, fillH);
-                        cr.fill();
-                    } else {
-                        const emptyH = Math.max(2, Math.round(2 * m.sf));
-                        cr.setSourceRGBA(col.r, col.g, col.b, 0.90);
-                        cr.rectangle(bx, height - emptyH, m.barW, emptyH);
-                        cr.fill();
-                    }
+                for (const grp of layout.groups) {
+                    const acctStale = !grp.acct.read_epoch || (now - grp.acct.read_epoch) > STALE_AFTER_SEC;
+                    // When only some accounts are stale, dim those accounts individually.
+                    const alphaScale = (!allStale && acctStale) ? 0.52 : 1.0;
 
-                    // Subtle highlight on the specific hovered bar
-                    if (isHoveredService && this._hoveredBarIndex === i) {
-                        cr.setSourceRGBA(1.0, 1.0, 1.0, 0.24);
-                        cr.rectangle(bx, 0, m.barW, height);
-                        cr.fill();
-                    }
+                    cr.setSourceRGBA(1.0, 1.0, 1.0, 0.13 * alphaScale);
+                    cr.rectangle(grp.x, 0, grp.w, height);
+                    cr.fill();
 
-                    // Dark glue divider between adjacent bars in this service
-                    if (i < count - 1) {
-                        cr.setSourceRGBA(0.0, 0.0, 0.0, 0.65);
-                        cr.rectangle(bx + m.barW, 0, m.sepW, height);
-                        cr.fill();
+                    const count = grp.bars.length;
+                    for (let i = 0; i < count; i++) {
+                        const br = grp.bars[i];
+                        const pct = clamp(Number(br.bar.percent) || 0, 0, 100);
+                        const col = levelColor(pct);
+
+                        if (pct > 0) {
+                            const minFill = Math.max(2, Math.round(2 * m.sf));
+                            const fillH = Math.max(minFill, Math.round((pct / 100) * height));
+                            const by = height - fillH;
+                            cr.setSourceRGBA(col.r, col.g, col.b, 0.96 * alphaScale);
+                            cr.rectangle(br.x, by, br.w, fillH);
+                            cr.fill();
+                        } else {
+                            const emptyH = Math.max(2, Math.round(2 * m.sf));
+                            cr.setSourceRGBA(col.r, col.g, col.b, 0.90 * alphaScale);
+                            cr.rectangle(br.x, height - emptyH, br.w, emptyH);
+                            cr.fill();
+                        }
+
+                        // Subtle highlight on the specific hovered bar
+                        if (
+                            isHoveredService &&
+                            this._hoveredAccountIndex === grp.accountIndex &&
+                            this._hoveredBarIndex === br.barIndex
+                        ) {
+                            cr.setSourceRGBA(1.0, 1.0, 1.0, 0.24);
+                            cr.rectangle(br.x, 0, br.w, height);
+                            cr.fill();
+                        }
+
+                        // Dark glue divider between adjacent bars in the same account
+                        if (i < count - 1) {
+                            cr.setSourceRGBA(0.0, 0.0, 0.0, 0.65);
+                            cr.rectangle(br.x + br.w, 0, m.sepW, height);
+                            cr.fill();
+                        }
                     }
+                }
+
+                // Faint solid vertical line separating distinct subscriptions for the same provider
+                if (layout.dividers.length > 0) {
+                    const lineW = m.lineW;
+                    cr.setSourceRGBA(1.0, 1.0, 1.0, isHoveredService ? 0.48 : 0.28);
+                    for (const div of layout.dividers) {
+                        const lineX = div.x + Math.floor((div.w - lineW) / 2);
+                        cr.rectangle(lineX, 0, lineW, height);
+                    }
+                    cr.fill();
                 }
             }
 
@@ -428,6 +581,31 @@ var QuotaMeters = class QuotaMeters {
             cr.fill();
         } finally {
             cr.$dispose();
+        }
+    }
+
+    _loadConfigSync() {
+        const path = configFilePath();
+        try {
+            const [ok, bytes] = GLib.file_get_contents(path);
+            if (!ok || !bytes)
+                return;
+            const parsed = JSON.parse(ByteArray.toString(bytes));
+            if (parsed && typeof parsed === 'object')
+                this._config.tailnet_scan = Boolean(parsed.tailnet_scan);
+        } catch (_e) {
+            // Config does not exist yet; keep defaults.
+        }
+    }
+
+    _saveConfigSync() {
+        const path = configFilePath();
+        try {
+            const dir = GLib.path_get_dirname(path);
+            GLib.mkdir_with_parents(dir, 0o755);
+            GLib.file_set_contents(path, `${JSON.stringify(this._config, null, 2)}\n`);
+        } catch (err) {
+            log(`[quota-meters] could not save config: ${err}`);
         }
     }
 
@@ -445,26 +623,91 @@ var QuotaMeters = class QuotaMeters {
         }
     }
 
-    _triggerRefresh() {
-        if (this._refreshing || this._destroyed)
+    _cancelInFlightRefresh() {
+        if (this._proc) {
+            const proc = this._proc;
+            this._proc = null;
+            try {
+                proc.send_signal(15);
+            } catch (_e) {
+                try {
+                    proc.force_exit();
+                } catch (_e2) {
+                    // Already exited
+                }
+            }
+        }
+        if (this._cancellable) {
+            const cancellable = this._cancellable;
+            this._cancellable = null;
+            cancellable.cancel();
+        }
+        this._refreshing = false;
+    }
+
+    _toggleTailnetScan() {
+        this._config.tailnet_scan = !this._config.tailnet_scan;
+        this._saveConfigSync();
+
+        // When turning off, drop remote-only accounts immediately for instant visual feedback.
+        if (!this._config.tailnet_scan && Array.isArray(this._data.services)) {
+            const nextServices = this._data.services.map((svc) => {
+                if (!svc || !Array.isArray(svc.accounts))
+                    return svc;
+                const localOnly = svc.accounts.filter(a => a && a.is_local);
+                if (!localOnly.length) {
+                    return Object.assign({}, svc, { accounts: [], bars: [] });
+                }
+                const primary = localOnly[0];
+                return Object.assign({}, svc, {
+                    accounts: localOnly,
+                    bars: primary.bars || [],
+                    meta: primary.meta,
+                    account: primary.account,
+                    read: primary.read,
+                    read_epoch: primary.read_epoch,
+                    error: primary.error,
+                });
+            });
+            this._data = Object.assign({}, this._data, {
+                tailnet: Object.assign({}, this._data.tailnet || {}, { enabled: false }),
+                services: nextServices,
+            });
+            this._applyData();
+        }
+
+        this._triggerRefresh(true);
+    }
+
+    _triggerRefresh(restart) {
+        if (this._destroyed)
             return;
+        if (this._refreshing) {
+            if (!restart)
+                return;
+            this._cancelInFlightRefresh();
+        }
         this._refreshing = true;
         this._rebuildMenu();
 
         const script = this._dir.get_child('quota_fetch.py').get_path();
+        const argv = ['python3', script, this._config.tailnet_scan ? '--tailnet' : '--no-tailnet'];
         try {
-            this._cancellable = new Gio.Cancellable();
+            const cancellable = new Gio.Cancellable();
+            this._cancellable = cancellable;
             const proc = Gio.Subprocess.new(
-                ['python3', script],
+                argv,
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
             );
             this._proc = proc;
-            proc.communicate_utf8_async(null, this._cancellable, (p, res) => {
-                if (this._proc === p)
+            proc.communicate_utf8_async(null, cancellable, (p, res) => {
+                const isCurrent = (this._proc === p);
+                if (isCurrent) {
                     this._proc = null;
-                this._refreshing = false;
-                this._cancellable = null;
-                if (this._destroyed)
+                    this._cancellable = null;
+                    this._refreshing = false;
+                }
+                if (this._destroyed || !isCurrent)
                     return;
                 try {
                     const [, stdout, stderr] = p.communicate_utf8_finish(res);
@@ -483,7 +726,7 @@ var QuotaMeters = class QuotaMeters {
                 }
                 this._rebuildMenu();
                 if (this._tooltip.visible && this._hoveredServiceId)
-                    this._showTooltip(this._hoveredServiceId, this._hoveredBarIndex);
+                    this._showTooltip(this._hoveredServiceId, this._hoveredAccountIndex, this._hoveredBarIndex);
             });
         } catch (err) {
             this._refreshing = false;
@@ -500,17 +743,14 @@ var QuotaMeters = class QuotaMeters {
             if (svc && svc.id)
                 this._serviceById[svc.id] = svc;
         }
-        const m = this._metrics();
         for (const spec of SERVICES) {
             const widget = this._widgets[spec.id];
             const svc = this._serviceById[spec.id];
-            const bars = (svc && Array.isArray(svc.bars)) ? svc.bars : [];
-            const count = Math.max(1, bars.length);
-            const width = m.border * 2 + count * m.barW + Math.max(0, count - 1) * m.sepW;
-            widget.area.set_width(width);
+            const layout = this._barLayout(spec.id);
+            widget.area.set_width(layout.width);
             widget.area.queue_repaint();
 
-            const resets = resetCountOf(svc);
+            const resets = totalResetCountOf(svc);
             if (resets > 0) {
                 widget.resetCountLabel.set_text(String(resets));
                 widget.resetBadge.show();
@@ -526,8 +766,15 @@ var QuotaMeters = class QuotaMeters {
         for (const spec of SERVICES) {
             const widget = this._widgets[spec.id];
             const svc = this._serviceById[spec.id];
-            const isStale = !svc || !svc.read_epoch || (now - svc.read_epoch) > STALE_AFTER_SEC;
+            const accounts = accountsOf(svc);
+            let isStale;
+            if (accounts.length > 0) {
+                isStale = accounts.every(a => !a.read_epoch || (now - a.read_epoch) > STALE_AFTER_SEC);
+            } else {
+                isStale = !svc || !svc.read_epoch || (now - svc.read_epoch) > STALE_AFTER_SEC;
+            }
             widget.group.opacity = isStale ? 145 : 255;
+            widget.area.queue_repaint();
         }
     }
 
@@ -549,78 +796,93 @@ var QuotaMeters = class QuotaMeters {
 
     _hideTooltipNow() {
         this._cancelHideTooltip();
-        this._setHovered(null, -1);
+        this._setHovered(null, -1, -1);
         if (this._tooltip)
             this._tooltip.hide();
     }
 
-    _showTooltip(serviceId, hoveredBarIndex) {
-        if (this._destroyed || this.menu.isOpen)
+    _appendTooltipNodesRow(acct) {
+        if (!this._config.tailnet_scan)
             return;
-        const spec = SERVICES.find(s => s.id === serviceId);
-        const widget = this._widgets[serviceId];
-        if (!spec || !widget)
+        const hosts = accountHostsLabel(acct);
+        const text = hosts ? `Nodes: ${hosts}` : (this._refreshing ? 'Nodes: scanning…' : '');
+        if (!text)
             return;
+        const label = new St.Label({
+            text,
+            style_class: 'quota-tip-nodes',
+        });
+        if (label.clutter_text)
+            label.clutter_text.line_wrap = true;
+        this._tooltip.add_child(label);
+    }
 
-        const svc = this._serviceById[serviceId];
-        this._tooltip.destroy_all_children();
-
-        const header = new St.BoxLayout({ style_class: 'quota-tip-header', y_align: Clutter.ActorAlign.CENTER });
-        header.add_child(new St.Icon({
-            gicon: this._iconForFile(spec.icon),
-            icon_size: 14,
-            y_align: Clutter.ActorAlign.CENTER,
-        }));
-        header.add_child(new St.Label({ text: spec.name, style_class: 'quota-tip-title', y_align: Clutter.ActorAlign.CENTER }));
-        const plan = svc && svc.meta && svc.meta.plan ? ` · ${svc.meta.plan}` : '';
-        header.add_child(new St.Label({
-            text: `${spec.harness}${plan}`,
-            style_class: 'quota-tip-sub',
-            x_expand: true,
-            x_align: Clutter.ActorAlign.END,
-            y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._tooltip.add_child(header);
-
-        const bars = (svc && Array.isArray(svc.bars)) ? svc.bars : [];
-        if (!bars.length) {
-            const msg = (svc && svc.error) ? svc.error : (this._refreshing ? 'Loading quotas…' : 'No reading yet');
-            this._tooltip.add_child(new St.Label({ text: msg, style_class: 'quota-tip-sub' }));
-        } else {
-            bars.forEach((bar, i) => {
-                const row = new St.BoxLayout({
-                    style_class: (i === hoveredBarIndex) ? 'quota-tip-row highlighted' : 'quota-tip-row',
-                    vertical: true,
-                });
-                const top = new St.BoxLayout({ style_class: 'quota-tip-row-top' });
-                const col = levelColor(bar.percent);
-                const swatch = new St.Bin({
-                    style: `width: 7px; height: 11px; border-radius: 2px; background-color: ${col.hex};`,
-                    y_align: Clutter.ActorAlign.CENTER,
-                });
-                const labelText = displayBarLabel(bar);
-                top.add_child(swatch);
-                top.add_child(new St.Label({
-                    text: labelText,
-                    style_class: 'quota-tip-label',
-                    x_expand: true,
+    _appendTooltipAccountRows(acct, accountIndex, hoveredAccountIndex, hoveredBarIndex, multiAccount) {
+        if (multiAccount) {
+            if (accountIndex > 0) {
+                this._tooltip.add_child(new St.Bin({ style_class: 'quota-tip-account-divider', x_expand: true }));
+            }
+            const subHead = new St.BoxLayout({ style_class: 'quota-tip-account-header', y_align: Clutter.ActorAlign.CENTER });
+            subHead.add_child(new St.Label({
+                text: accountDisplayLabel(acct),
+                style_class: 'quota-tip-account-name',
+                x_expand: true,
+                y_align: Clutter.ActorAlign.CENTER,
+            }));
+            if (acct.meta && acct.meta.plan) {
+                subHead.add_child(new St.Label({
+                    text: String(acct.meta.plan),
+                    style_class: 'quota-tip-sub',
                     y_align: Clutter.ActorAlign.CENTER,
                 }));
-                top.add_child(new St.Label({
-                    text: `${Math.round(bar.percent)}%`,
-                    style_class: 'quota-tip-pct',
-                    y_align: Clutter.ActorAlign.CENTER,
+            }
+            this._tooltip.add_child(subHead);
+            this._appendTooltipNodesRow(acct);
+        } else if (this._config.tailnet_scan) {
+            if (acct.account && acct.account.label) {
+                this._tooltip.add_child(new St.Label({
+                    text: String(acct.account.label),
+                    style_class: 'quota-tip-account-meta',
                 }));
-                row.add_child(top);
-
-                const resetStr = formatReset(bar.reset_epoch);
-                if (resetStr)
-                    row.add_child(new St.Label({ text: resetStr, style_class: 'quota-tip-reset' }));
-                this._tooltip.add_child(row);
-            });
+            }
+            this._appendTooltipNodesRow(acct);
         }
 
-        const tipResets = resetCountOf(svc);
+        const bars = Array.isArray(acct.bars) ? acct.bars : [];
+        bars.forEach((bar, bi) => {
+            const isHighlighted = (accountIndex === hoveredAccountIndex && bi === hoveredBarIndex);
+            const row = new St.BoxLayout({
+                style_class: isHighlighted ? 'quota-tip-row highlighted' : 'quota-tip-row',
+                vertical: true,
+            });
+            const top = new St.BoxLayout({ style_class: 'quota-tip-row-top' });
+            const col = levelColor(bar.percent);
+            const swatch = new St.Bin({
+                style: `width: 7px; height: 11px; border-radius: 2px; background-color: ${col.hex};`,
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            const labelText = displayBarLabel(bar);
+            top.add_child(swatch);
+            top.add_child(new St.Label({
+                text: labelText,
+                style_class: 'quota-tip-label',
+                x_expand: true,
+                y_align: Clutter.ActorAlign.CENTER,
+            }));
+            top.add_child(new St.Label({
+                text: `${Math.round(bar.percent)}%`,
+                style_class: 'quota-tip-pct',
+                y_align: Clutter.ActorAlign.CENTER,
+            }));
+            row.add_child(top);
+
+            const resetStr = formatReset(bar.reset_epoch);
+            if (resetStr)
+                row.add_child(new St.Label({ text: resetStr, style_class: 'quota-tip-reset' }));
+            this._tooltip.add_child(row);
+        });
+
+        const tipResets = resetCountOf(acct);
         if (tipResets > 0) {
             const resetRow = new St.BoxLayout({ style_class: 'quota-tip-resets', y_align: Clutter.ActorAlign.CENTER });
             resetRow.add_child(new St.Icon({
@@ -634,16 +896,63 @@ var QuotaMeters = class QuotaMeters {
                 y_align: Clutter.ActorAlign.CENTER,
             }));
             this._tooltip.add_child(resetRow);
-            const details = (svc.meta && Array.isArray(svc.meta.reset_details)) ? svc.meta.reset_details : [];
+            const details = (acct.meta && Array.isArray(acct.meta.reset_details)) ? acct.meta.reset_details : [];
             for (const line of details)
                 this._tooltip.add_child(new St.Label({ text: String(line), style_class: 'quota-tip-resets-detail' }));
         }
 
-        if (svc && svc.error && bars.length) {
+        if (acct.error && bars.length) {
             this._tooltip.add_child(new St.Label({
-                text: `Last refresh failed: ${svc.error}`,
+                text: `Last refresh failed: ${acct.error}`,
                 style_class: 'quota-tip-error',
             }));
+        }
+    }
+
+    _showTooltip(serviceId, hoveredAccountIndex, hoveredBarIndex) {
+        if (this._destroyed || this.menu.isOpen)
+            return;
+        const spec = SERVICES.find(s => s.id === serviceId);
+        const widget = this._widgets[serviceId];
+        if (!spec || !widget)
+            return;
+
+        const svc = this._serviceById[serviceId];
+        const accounts = accountsOf(svc);
+        const multiAccount = accounts.length > 1;
+        this._tooltip.destroy_all_children();
+
+        const header = new St.BoxLayout({ style_class: 'quota-tip-header', y_align: Clutter.ActorAlign.CENTER });
+        header.add_child(new St.Icon({
+            gicon: this._iconForFile(spec.icon),
+            icon_size: 14,
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        header.add_child(new St.Label({ text: spec.name, style_class: 'quota-tip-title', y_align: Clutter.ActorAlign.CENTER }));
+        let subText = spec.harness;
+        if (multiAccount) {
+            subText = `${spec.harness} · ${accounts.length} accounts`;
+        } else if (accounts.length === 1 && accounts[0].meta && accounts[0].meta.plan) {
+            subText = `${spec.harness} · ${accounts[0].meta.plan}`;
+        } else if (svc && svc.meta && svc.meta.plan) {
+            subText = `${spec.harness} · ${svc.meta.plan}`;
+        }
+        header.add_child(new St.Label({
+            text: subText,
+            style_class: 'quota-tip-sub',
+            x_expand: true,
+            x_align: Clutter.ActorAlign.END,
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._tooltip.add_child(header);
+
+        if (!accounts.length) {
+            const msg = (svc && svc.error) ? svc.error : (this._refreshing ? 'Loading quotas…' : 'No reading yet');
+            this._tooltip.add_child(new St.Label({ text: msg, style_class: 'quota-tip-sub' }));
+        } else {
+            accounts.forEach((acct, ai) => {
+                this._appendTooltipAccountRows(acct, ai, hoveredAccountIndex, hoveredBarIndex, multiAccount);
+            });
         }
 
         const updatedEpoch = svc && svc.read_epoch;
@@ -726,6 +1035,115 @@ var QuotaMeters = class QuotaMeters {
         return box;
     }
 
+    _appendMenuAccountBody(section, acct, dark, multiAccount, accountIndex) {
+        if (multiAccount) {
+            if (accountIndex > 0) {
+                section.add_child(new St.Bin({ style_class: 'quota-menu-account-divider', x_expand: true }));
+            }
+            const subHeader = new St.BoxLayout({ style_class: 'quota-menu-account-header', y_align: Clutter.ActorAlign.CENTER });
+            const titleText = accountDisplayLabel(acct);
+            const workspace = acct.account && acct.account.workspace ? String(acct.account.workspace) : '';
+            const showWorkspace = workspace && workspace.toLowerCase() !== titleText.toLowerCase();
+            subHeader.add_child(new St.Label({
+                text: showWorkspace ? `${titleText} · ${workspace}` : titleText,
+                style_class: 'quota-menu-account-name',
+                x_expand: true,
+                y_align: Clutter.ActorAlign.CENTER,
+            }));
+            const hosts = accountHostsLabel(acct);
+            if (hosts) {
+                subHeader.add_child(new St.Label({
+                    text: hosts,
+                    style_class: 'quota-menu-account-host',
+                    y_align: Clutter.ActorAlign.CENTER,
+                }));
+            }
+            if (acct.meta && acct.meta.plan) {
+                subHeader.add_child(new St.Label({
+                    text: String(acct.meta.plan),
+                    style_class: 'quota-menu-plan',
+                    y_align: Clutter.ActorAlign.CENTER,
+                }));
+            }
+            section.add_child(subHeader);
+        } else if (this._config.tailnet_scan) {
+            const parts = [];
+            if (acct.account && acct.account.label)
+                parts.push(String(acct.account.label));
+            const hosts = accountHostsLabel(acct);
+            if (hosts)
+                parts.push(hosts);
+            if (parts.length) {
+                section.add_child(new St.Label({
+                    text: parts.join(' · '),
+                    style_class: 'quota-menu-account-sub',
+                }));
+            }
+        }
+
+        const bars = Array.isArray(acct.bars) ? acct.bars : [];
+        for (const bar of bars)
+            section.add_child(this._buildMenuBarRow(bar));
+
+        const menuResets = resetCountOf(acct);
+        if (menuResets > 0) {
+            const resetRow = new St.BoxLayout({ style_class: 'quota-menu-resets', y_align: Clutter.ActorAlign.CENTER });
+            resetRow.add_child(new St.Icon({
+                gicon: this._iconForFile(dark ? 'reset.svg' : 'reset-dark.svg'),
+                icon_size: 13,
+                y_align: Clutter.ActorAlign.CENTER,
+            }));
+            resetRow.add_child(new St.Label({
+                text: formatResetCount(menuResets),
+                style_class: 'quota-menu-resets-text',
+                y_align: Clutter.ActorAlign.CENTER,
+            }));
+            section.add_child(resetRow);
+            const details = (acct.meta && Array.isArray(acct.meta.reset_details)) ? acct.meta.reset_details : [];
+            for (const line of details)
+                section.add_child(new St.Label({ text: String(line), style_class: 'quota-menu-resets-detail' }));
+        }
+
+        if (acct.meta) {
+            if (acct.meta.credits)
+                section.add_child(new St.Label({ text: String(acct.meta.credits), style_class: 'quota-menu-reset' }));
+
+            if (Array.isArray(acct.meta.secondary_bars) && acct.meta.secondary_bars.length) {
+                section.add_child(new St.Label({
+                    text: acct.meta.secondary_label || 'Other pool',
+                    style_class: 'quota-menu-secondary-title',
+                }));
+                for (const sbar of acct.meta.secondary_bars)
+                    section.add_child(this._buildMenuBarRow(sbar));
+            }
+        }
+
+        if (acct.error && bars.length) {
+            section.add_child(new St.Label({
+                text: `Refresh error: ${acct.error}`,
+                style_class: 'quota-menu-error',
+            }));
+        }
+    }
+
+    _tailnetSubtitle() {
+        if (!this._config.tailnet_scan)
+            return 'Local machine only';
+        if (this._refreshing)
+            return 'Scanning tailnet…';
+        const tn = this._data.tailnet;
+        if (!tn || !tn.enabled)
+            return 'Enabled · waiting for scan';
+        if (tn.error)
+            return String(tn.error);
+        const hosts = Array.isArray(tn.hosts_ok) ? tn.hosts_ok : [];
+        if (!hosts.length)
+            return 'No reachable hosts';
+        if (hosts.length <= 3)
+            return `${hosts.length === 1 ? '1 host' : `${hosts.length} hosts`}: ${hosts.join(', ')}`;
+        return `${hosts.length} hosts scanned`;
+    }
+
     _rebuildMenu() {
         this.menu.removeAll();
 
@@ -748,6 +1166,8 @@ var QuotaMeters = class QuotaMeters {
                 listBox.add_child(new St.Bin({ style_class: 'quota-menu-divider', x_expand: true }));
 
             const svc = this._serviceById[spec.id];
+            const accounts = accountsOf(svc);
+            const multiAccount = accounts.length > 1;
             const section = new St.BoxLayout({ style_class: 'quota-menu-section', vertical: true, x_expand: true });
 
             const header = new St.BoxLayout({ style_class: 'quota-menu-header', y_align: Clutter.ActorAlign.CENTER });
@@ -763,7 +1183,19 @@ var QuotaMeters = class QuotaMeters {
                 x_expand: true,
                 y_align: Clutter.ActorAlign.CENTER,
             }));
-            if (svc && svc.meta && svc.meta.plan) {
+            if (multiAccount) {
+                header.add_child(new St.Label({
+                    text: `${accounts.length} accounts`,
+                    style_class: 'quota-menu-plan',
+                    y_align: Clutter.ActorAlign.CENTER,
+                }));
+            } else if (accounts.length === 1 && accounts[0].meta && accounts[0].meta.plan) {
+                header.add_child(new St.Label({
+                    text: String(accounts[0].meta.plan),
+                    style_class: 'quota-menu-plan',
+                    y_align: Clutter.ActorAlign.CENTER,
+                }));
+            } else if (svc && svc.meta && svc.meta.plan) {
                 header.add_child(new St.Label({
                     text: String(svc.meta.plan),
                     style_class: 'quota-menu-plan',
@@ -772,53 +1204,13 @@ var QuotaMeters = class QuotaMeters {
             }
             section.add_child(header);
 
-            const bars = (svc && Array.isArray(svc.bars)) ? svc.bars : [];
-            if (!bars.length) {
+            if (!accounts.length) {
                 const msg = (svc && svc.error) ? svc.error : (this._refreshing ? 'Loading…' : 'No reading available');
                 section.add_child(new St.Label({ text: msg, style_class: 'quota-menu-reset' }));
             } else {
-                for (const bar of bars)
-                    section.add_child(this._buildMenuBarRow(bar));
-            }
-
-            const menuResets = resetCountOf(svc);
-            if (menuResets > 0) {
-                const resetRow = new St.BoxLayout({ style_class: 'quota-menu-resets', y_align: Clutter.ActorAlign.CENTER });
-                resetRow.add_child(new St.Icon({
-                    gicon: this._iconForFile(dark ? 'reset.svg' : 'reset-dark.svg'),
-                    icon_size: 13,
-                    y_align: Clutter.ActorAlign.CENTER,
-                }));
-                resetRow.add_child(new St.Label({
-                    text: formatResetCount(menuResets),
-                    style_class: 'quota-menu-resets-text',
-                    y_align: Clutter.ActorAlign.CENTER,
-                }));
-                section.add_child(resetRow);
-                const details = (svc.meta && Array.isArray(svc.meta.reset_details)) ? svc.meta.reset_details : [];
-                for (const line of details)
-                    section.add_child(new St.Label({ text: String(line), style_class: 'quota-menu-resets-detail' }));
-            }
-
-            if (svc && svc.meta) {
-                if (svc.meta.credits)
-                    section.add_child(new St.Label({ text: String(svc.meta.credits), style_class: 'quota-menu-reset' }));
-
-                if (Array.isArray(svc.meta.secondary_bars) && svc.meta.secondary_bars.length) {
-                    section.add_child(new St.Label({
-                        text: svc.meta.secondary_label || 'Other pool',
-                        style_class: 'quota-menu-secondary-title',
-                    }));
-                    for (const sbar of svc.meta.secondary_bars)
-                        section.add_child(this._buildMenuBarRow(sbar));
-                }
-            }
-
-            if (svc && svc.error && bars.length) {
-                section.add_child(new St.Label({
-                    text: `Refresh error: ${svc.error}`,
-                    style_class: 'quota-menu-error',
-                }));
+                accounts.forEach((acct, ai) => {
+                    this._appendMenuAccountBody(section, acct, dark, multiAccount, ai);
+                });
             }
 
             listBox.add_child(section);
@@ -828,6 +1220,43 @@ var QuotaMeters = class QuotaMeters {
         this.menu.addMenuItem(this._makeMenuItem(scroll));
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        // Tailnet scan option row
+        const settingRow = new St.BoxLayout({
+            style_class: 'quota-menu-setting',
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        if (dark)
+            settingRow.add_style_class_name('quota-menu-dark');
+
+        const settingText = new St.BoxLayout({
+            style_class: 'quota-menu-setting-text',
+            vertical: true,
+            x_expand: true,
+        });
+        settingText.add_child(new St.Label({
+            text: 'Scan tailnet',
+            style_class: 'quota-menu-setting-title',
+        }));
+        settingText.add_child(new St.Label({
+            text: this._tailnetSubtitle(),
+            style_class: 'quota-menu-setting-sub',
+        }));
+        settingRow.add_child(settingText);
+
+        const toggleBtn = new St.Button({
+            label: this._config.tailnet_scan ? 'On' : 'Off',
+            style_class: this._config.tailnet_scan ? 'quota-toggle-button active' : 'quota-toggle-button',
+            reactive: true,
+            can_focus: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        toggleBtn.connect('clicked', () => {
+            this._toggleTailnetScan();
+        });
+        settingRow.add_child(toggleBtn);
+        this.menu.addMenuItem(this._makeMenuItem(settingRow));
 
         const footer = new St.BoxLayout({ style_class: 'quota-menu-footer', x_expand: true, y_align: Clutter.ActorAlign.CENTER });
         if (dark)
@@ -879,22 +1308,7 @@ var QuotaMeters = class QuotaMeters {
             GLib.source_remove(this._tickTimerId);
             this._tickTimerId = 0;
         }
-        if (this._proc) {
-            try {
-                this._proc.send_signal(15);
-            } catch (_e) {
-                try {
-                    this._proc.force_exit();
-                } catch (_e2) {
-                    // Already exited
-                }
-            }
-            this._proc = null;
-        }
-        if (this._cancellable) {
-            this._cancellable.cancel();
-            this._cancellable = null;
-        }
+        this._cancelInFlightRefresh();
         if (this._tooltip) {
             this._tooltip.destroy();
             this._tooltip = null;

@@ -135,6 +135,36 @@
     padding-left: 19px;
 }
 
+.quota-tip-account-meta {
+    font-size: 8.5pt;
+    font-weight: bold;
+    color: #dfe4e8;
+    padding: 1px 2px 0px 2px;
+}
+
+.quota-tip-nodes {
+    font-size: 8.2pt;
+    color: #9aa1a8;
+    padding: 0px 2px 2px 2px;
+}
+
+.quota-tip-account-divider {
+    height: 1px;
+    background-color: rgba(255, 255, 255, 0.12);
+    margin: 3px 2px;
+}
+
+.quota-tip-account-header {
+    spacing: 8px;
+    padding: 1px 2px 0px 2px;
+}
+
+.quota-tip-account-name {
+    font-size: 8.8pt;
+    font-weight: bold;
+    color: #dfe4e8;
+}
+
 /* Click popup menu (matches Ubuntu Yaru light popup surface) */
 .quota-menu-scroll {
     max-height: 680px;
@@ -239,6 +269,79 @@
     padding-left: 19px;
 }
 
+.quota-menu-account-divider {
+    height: 1px;
+    background-color: rgba(0, 0, 0, 0.08);
+    margin: 5px 0px 3px 0px;
+}
+
+.quota-menu-account-header {
+    spacing: 6px;
+    padding-top: 2px;
+}
+
+.quota-menu-account-name {
+    font-size: 8.8pt;
+    font-weight: bold;
+    color: #363c40;
+}
+
+.quota-menu-account-host {
+    font-size: 8pt;
+    color: #6c737a;
+}
+
+.quota-menu-account-sub {
+    font-size: 8.1pt;
+    color: #6c737a;
+    padding-bottom: 1px;
+}
+
+.quota-menu-setting {
+    padding: 4px 12px 2px 12px;
+    spacing: 10px;
+}
+
+.quota-menu-setting-text {
+    spacing: 1px;
+}
+
+.quota-menu-setting-title {
+    font-size: 9pt;
+    font-weight: bold;
+    color: #2e3436;
+}
+
+.quota-menu-setting-sub {
+    font-size: 8pt;
+    color: #6c737a;
+}
+
+.quota-toggle-button {
+    font-size: 8.5pt;
+    font-weight: bold;
+    color: #4b5560;
+    background-color: rgba(0, 0, 0, 0.07);
+    border: 1px solid rgba(0, 0, 0, 0.16);
+    border-radius: 10px;
+    padding: 2px 11px;
+    min-width: 34px;
+}
+
+.quota-toggle-button:hover {
+    background-color: rgba(0, 0, 0, 0.12);
+}
+
+.quota-toggle-button.active {
+    color: #ffffff;
+    background-color: #2e9c6b;
+    border-color: #258258;
+}
+
+.quota-toggle-button.active:hover {
+    background-color: #26895d;
+}
+
 .quota-menu-footer {
     padding: 4px 12px;
     spacing: 10px;
@@ -272,7 +375,10 @@
 .quota-menu-dark .quota-menu-bar-name,
 .quota-menu-dark .quota-menu-bar-pct,
 .quota-menu-dark .quota-menu-plan,
-.quota-menu-dark .quota-refresh-button {
+.quota-menu-dark .quota-menu-account-name,
+.quota-menu-dark .quota-menu-setting-title,
+.quota-menu-dark .quota-refresh-button,
+.quota-menu-dark .quota-toggle-button {
     color: #f4f5f4;
 }
 
@@ -280,18 +386,34 @@
 .quota-menu-dark .quota-menu-reset,
 .quota-menu-dark .quota-menu-resets-detail,
 .quota-menu-dark .quota-menu-secondary-title,
+.quota-menu-dark .quota-menu-account-host,
+.quota-menu-dark .quota-menu-account-sub,
+.quota-menu-dark .quota-menu-setting-sub,
 .quota-menu-dark .quota-menu-updated {
     color: #b1b8bf;
 }
 
 .quota-menu-dark .quota-menu-divider,
+.quota-menu-dark .quota-menu-account-divider,
 .quota-menu-dark .quota-menu-plan,
-.quota-menu-dark .quota-refresh-button {
+.quota-menu-dark .quota-refresh-button,
+.quota-menu-dark .quota-toggle-button {
     background-color: rgba(255, 255, 255, 0.10);
 }
 
-.quota-menu-dark .quota-refresh-button:hover {
+.quota-menu-dark .quota-refresh-button:hover,
+.quota-menu-dark .quota-toggle-button:hover {
     background-color: rgba(255, 255, 255, 0.18);
+}
+
+.quota-menu-dark .quota-toggle-button.active {
+    color: #ffffff;
+    background-color: #2e9c6b;
+    border-color: #3db880;
+}
+
+.quota-menu-dark .quota-toggle-button.active:hover {
+    background-color: #36ae78;
 }
 
 .quota-menu-dark .quota-menu-error {
