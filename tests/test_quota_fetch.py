@@ -388,3 +388,51 @@ echo '{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buck
             gemini = next(s for s in snap["services"] if s["id"] == "gemini")
             self.assertEqual(gemini["bars"][0]["percent"], 88.0)
             self.assertEqual(gemini["account"]["email"], "ssh-user@gmail.com")
+
+    def test_claude_limit_reset_grants(self):
+        cedar = {
+            "eligible": True,
+            "grants": [
+                {"type": "full", "resets_left": 1, "usable_now": True, "paused": False,
+                 "starts_at": "2026-12-21T19:00:00+00:00", "ends_at": "2026-12-25T07:59:00+00:00"},
+                {"type": "full", "resets_left": 1, "ends_at": "2026-12-01T00:00:00+00:00"},
+                {"type": "five_hour", "resets_left": 0},
+                {"type": "full", "resets_left": 2, "paused": True},
+            ],
+        }
+        now = quota_fetch.parse_epoch("2026-12-24T00:00:00+00:00")
+        count, details, expires = quota_fetch._parse_claude_reset_grants(cedar, now=now)
+        self.assertEqual(count, 1)
+        self.assertEqual(expires, quota_fetch.parse_epoch("2026-12-25T07:59:00+00:00"))
+        self.assertEqual(len(details), 1)
+        self.assertTrue(details[0].startswith("Full reset, use by "))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "cfg").mkdir()
+            (tmp_path / "cfg" / ".credentials.json").write_text(
+                json.dumps({"claudeAiOauth": {"accessToken": "tok", "expiresAt": 4102444800000}}), encoding="utf-8"
+            )
+            _write_exe(
+                tmp_path / "claude",
+                r"""#!/bin/sh
+[ "$1" = --version ] && { echo '9.8.7 (Claude Code)'; exit 0; }
+[ "$1" = auth ] && { echo '{"loggedIn":true}'; exit 0; }
+printf '%s\n' '{"result":"Current session: 10% used"}'
+""",
+            )
+            seen = {}
+
+            def fake_get(url, headers, timeout=15):
+                seen.update(url=url, headers=headers)
+                return {"cedar_ember": dict(cedar, grants=cedar["grants"][:1])}
+
+            env = {"PATH": tmp, "CLAUDE_CONFIG_DIR": str(tmp_path / "cfg")}
+            with patch.object(quota_fetch, "_http_get_json", fake_get):
+                _, _, meta, err = quota_fetch.asyncio.run(quota_fetch._probe_claude(tmp, env))
+            self.assertIsNone(err)
+            self.assertEqual(meta["resets_available"], 1)
+            self.assertEqual(meta["reset_expires_epoch"], expires)
+            self.assertIn("cedar_ember=1", seen["url"])
+            self.assertEqual(seen["headers"]["Authorization"], "Bearer tok")
+            self.assertEqual(seen["headers"]["User-Agent"], "claude-cli/9.8.7 (external, cli)")

@@ -17,6 +17,7 @@ import signal
 import socket
 import sys
 import time
+import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -25,6 +26,14 @@ DEFAULT_CACHE = CACHE_DIR / "snapshot.json"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "quota-meters"
 DEFAULT_CONFIG = CONFIG_DIR / "config.json"
 
+# NOTE: Claude limit resets come from an unofficial, undocumented endpoint, found by reading
+# strings in the Claude Code binary (2.1.357) rather than from any published API. Only
+# Claude/Anthropic accounts use it. It is fragile and may break without notice: the query
+# flag `cedar_ember` is an internal code name, and the server reports `eligible: false`
+# (ineligible_reason "surface") unless the User-Agent looks like Claude Code's. If resets
+# stop showing, check `_fetch_claude_reset_grants` and `_parse_claude_reset_grants` first.
+# A failure here only hides the reset badge; the usage bars come from `claude -p /usage`.
+CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
 SESSION_VARIABLES = ("CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "CODEX_THREAD_ID")
 REMOTE_STALE_DROP_SEC = 24 * 3600
 TAILNET_SSH_CONNECT_TIMEOUT = 5
@@ -398,12 +407,15 @@ def _extract_reset_info(value):
     return 0, []
 
 
-def _record_resets(meta, count, details=None):
+def _record_resets(meta, count, details=None, expires_epoch=None):
     if count and count > 0:
         meta["resets_available"] = int(count)
         meta["reset_credits"] = f"{int(count)} reset available" if int(count) == 1 else f"{int(count)} resets available"
         if details:
             meta["reset_details"] = list(details)
+        if expires_epoch:
+            meta["reset_expires_epoch"] = expires_epoch
+            meta["reset_expires"] = iso_local(expires_epoch)
 
 
 def _format_claude_plan(auth_payload, result_text):
@@ -438,11 +450,98 @@ def _find_cli(name, env):
     return binary
 
 
+async def _claude_oauth_token(cwd, env):
+    """Return the Claude Code OAuth access token, or None if it is missing or expired."""
+    config_dir = env.get("CLAUDE_CONFIG_DIR") or (str(Path(env["HOME"]) / ".claude") if env.get("HOME") else None)
+    creds = {}
+    if config_dir:
+        try:
+            creds = json.loads((Path(config_dir) / ".credentials.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            creds = {}
+    if not creds and sys.platform == "darwin":
+        out = await _run_command(
+            ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"], cwd, env, timeout=10
+        )
+        creds = _json_in(out)
+    oauth = creds.get("claudeAiOauth") if isinstance(creds, dict) else None
+    if not isinstance(oauth, dict) or not oauth.get("accessToken"):
+        return None
+    expires = parse_epoch(oauth.get("expiresAt"))
+    if expires and expires < time.time() + 60:
+        return None
+    return str(oauth["accessToken"])
+
+
+def _http_get_json(url, headers, timeout=15):
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _format_grant_deadline(epoch):
+    return datetime.fromtimestamp(epoch).strftime("%a %b %d, %I:%M %p").replace(" 0", " ")
+
+
+def _parse_claude_reset_grants(cedar, now=None):
+    """Return (count, details, earliest expiry epoch) for limit resets held, from the cedar_ember object."""
+    now = time.time() if now is None else now
+    count, details, earliest = 0, [], None
+    for grant in cedar.get("grants") or []:
+        if not isinstance(grant, dict) or grant.get("paused"):
+            continue
+        left = grant.get("resets_left")
+        if isinstance(left, bool) or not isinstance(left, (int, float)) or left <= 0:
+            continue
+        starts, ends = parse_epoch(grant.get("starts_at")), parse_epoch(grant.get("ends_at"))
+        if (starts and starts > now) or (ends and ends <= now):
+            continue
+        count += int(left)
+        kind = {"full": "Full", "five_hour": "5-hour"}.get(grant.get("type"), "Limit")
+        line = f"{kind} reset" if int(left) == 1 else f"{int(left)} {kind.lower()} resets"
+        if ends:
+            line += f", use by {_format_grant_deadline(ends)}"
+            earliest = ends if earliest is None else min(earliest, ends)
+        if grant.get("use_requires_limit") and not grant.get("usable_now"):
+            line += " (once at a limit)"
+        details.append(line)
+    return count, details, earliest
+
+
+async def _fetch_claude_reset_grants(cwd, env, version_out):
+    """Ask the usage endpoint for limit resets, which `claude -p /usage` does not request.
+
+    NOTE: unofficial and fragile; see the note above CLAUDE_USAGE_URL. Returns None on any
+    failure so that the caller falls back to the old reset heuristics.
+    """
+    token = await _claude_oauth_token(cwd, env)
+    if not token:
+        return None
+    m = re.search(rb"\d+\.\d+\.\d+", version_out or b"")
+    agent = f"claude-cli/{m.group(0).decode()} (external, cli)" if m else "claude-cli (external, cli)"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "anthropic-beta": "oauth-2025-04-20",
+        "Content-Type": "application/json",
+        "User-Agent": agent,
+    }
+    loop = asyncio.get_event_loop()
+    try:
+        body = await loop.run_in_executor(None, _http_get_json, CLAUDE_USAGE_URL, headers)
+    except (OSError, ValueError):
+        return None
+    cedar = body.get("cedar_ember") if isinstance(body, dict) else None
+    if not isinstance(cedar, dict) or not cedar.get("eligible"):
+        return None
+    return _parse_claude_reset_grants(cedar)
+
+
 async def _probe_claude(cwd, env):
     binary = _find_cli("claude", env)
-    usage_out, auth_out = await asyncio.gather(
+    usage_out, auth_out, version_out = await asyncio.gather(
         _run_command([binary, "-p", "/usage", "--output-format", "json"], cwd, env, timeout=60),
         _run_command([binary, "auth", "status"], cwd, env, timeout=15),
+        _run_command([binary, "--version"], cwd, env, timeout=15),
     )
     payload = _json_in(usage_out)
     result_text = str(payload.get("result") or "")
@@ -457,6 +556,10 @@ async def _probe_claude(cwd, env):
     account = _extract_claude_account(auth_payload)
     if account:
         meta["_account"] = account
+    grants = await _fetch_claude_reset_grants(cwd, env, version_out)
+    if grants is not None:
+        _record_resets(meta, *grants)
+        return windows, resets, meta, None
     usage_obj = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
     for source in (payload, usage_obj):
         for key in ("reset_credits", "resets_available", "usage_resets", "rateLimitResetCredits"):

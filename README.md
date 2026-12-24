@@ -47,7 +47,7 @@ On X11, if the shell hasn't discovered the extension yet, press Alt+F2, type `r`
 
 - Each bar spans the full panel height. Its fill shows the remaining percentage for one quota window. Longer windows come first, with general limits before model-specific limits.
 - A dim icon and solid dark empty bar mean the CLI is missing. A temporary fetch failure keeps the last reading. Readings older than 20 minutes dim.
-- Hover over a bar for its percentage, reset time and countdown. A green arrow and count show any manual resets available.
+- Hover over a bar for its percentage, reset time and countdown. An arrow and count show any manual resets available, colored like the bars by the time left to use the earliest one: green over 7 days, yellow-green 3–7 days, amber 1–3 days, light red 6–24 hours, deep red under 6 hours.
 - Click for the full breakdown, including Antigravity's secondary pool when available, to toggle **Scan tailnet**, or to refresh manually.
 - When **Scan tailnet** is enabled (stored in `~/.config/quota-meters/config.json`), the fetcher discovers online Tailscale peers via `tailscale status --json`, probes reachable machines over non-interactive SSH, and deduplicates subscriptions by account ID and login email. Distinct subscriptions for the same provider appear as separate sets of bars separated by a faint vertical line.
 
@@ -55,7 +55,7 @@ On X11, if the shell hasn't discovered the extension yet, press Alt+F2, type `r`
 
 Both desktops use [shared/indicator.js](shared/indicator.js), [shared/stylesheet.css](shared/stylesheet.css) and the [same icons](shared/icons/). The desktop folders contain the entry points, metadata and links to those shared files.
 
-[shared/quota_fetch.py](shared/quota_fetch.py) requires Python 3.8+ and checks the installed `claude`, `codex` and `agy` CLIs every five minutes while the meters are running. Sign in to the CLIs you use. The fetcher reads usage without requesting model completions. It saves the snapshot to `~/.cache/quota-meters/snapshot.json` by default.
+[shared/quota_fetch.py](shared/quota_fetch.py) requires Python 3.8+ and checks the installed `claude`, `codex` and `agy` CLIs every five minutes while the meters are running. Sign in to the CLIs you use. The fetcher reads usage without requesting model completions. Claude's `/usage` command does not report limit resets, so for those the fetcher reuses Claude Code's sign-in token (from `~/.claude/.credentials.json`, or the Keychain on macOS) to ask the same usage endpoint the CLI uses. It saves the snapshot to `~/.cache/quota-meters/snapshot.json` by default.
 
 ```bash
 python3 quota_fetch.py            # Fetch usage and update the cache

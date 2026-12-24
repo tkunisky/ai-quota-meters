@@ -52,12 +52,41 @@ function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
 }
 
+// Five levels from most urgent to least, shared by the bars and the reset badges.
+const LEVEL_COLORS = [
+    { r: 0.78, g: 0.22, b: 0.20, hex: '#c73833' },
+    { r: 0.89, g: 0.34, b: 0.32, hex: '#e35752' },
+    { r: 0.90, g: 0.67, b: 0.24, hex: '#e6ab3d' },
+    { r: 0.64, g: 0.78, b: 0.24, hex: '#a3c73d' },
+    { r: 0.26, g: 0.72, b: 0.51, hex: '#42b883' },
+];
+
 function levelColor(percent) {
-    if (percent <= 5) return { r: 0.78, g: 0.22, b: 0.20, hex: '#c73833' };
-    if (percent <= 15) return { r: 0.89, g: 0.34, b: 0.32, hex: '#e35752' };
-    if (percent <= 25) return { r: 0.90, g: 0.67, b: 0.24, hex: '#e6ab3d' };
-    if (percent <= 50) return { r: 0.64, g: 0.78, b: 0.24, hex: '#a3c73d' };
-    return { r: 0.26, g: 0.72, b: 0.51, hex: '#42b883' };
+    if (percent <= 5) return LEVEL_COLORS[0];
+    if (percent <= 15) return LEVEL_COLORS[1];
+    if (percent <= 25) return LEVEL_COLORS[2];
+    if (percent <= 50) return LEVEL_COLORS[3];
+    return LEVEL_COLORS[4];
+}
+
+// Color a held limit reset by the time left to use it; null when its expiry is unknown.
+function resetExpiryColor(expiresEpoch) {
+    if (!expiresEpoch || !isFinite(expiresEpoch))
+        return null;
+    const hours = (expiresEpoch - Date.now() / 1000) / 3600;
+    if (hours < 6) return LEVEL_COLORS[0];
+    if (hours < 24) return LEVEL_COLORS[1];
+    if (hours < 72) return LEVEL_COLORS[2];
+    if (hours < 168) return LEVEL_COLORS[3];
+    return LEVEL_COLORS[4];
+}
+
+function resetIconFile(color, fallback) {
+    return color ? `reset-${color.hex.slice(1)}.svg` : fallback;
+}
+
+function resetTextStyle(color) {
+    return color ? `color: ${color.hex};` : '';
 }
 
 function formatReset(resetEpoch) {
@@ -120,6 +149,11 @@ function resetCountOf(entry) {
     return (typeof raw === 'number' && isFinite(raw) && raw > 0) ? Math.floor(raw) : 0;
 }
 
+function resetExpiryOf(entry) {
+    const raw = entry && entry.meta && entry.meta.reset_expires_epoch;
+    return (resetCountOf(entry) > 0 && typeof raw === 'number' && isFinite(raw) && raw > 0) ? raw : null;
+}
+
 function formatResetCount(count) {
     return count === 1 ? '1 reset available' : `${count} resets available`;
 }
@@ -154,6 +188,17 @@ function totalResetCountOf(svc) {
     for (const acct of accounts)
         total += resetCountOf(acct);
     return total;
+}
+
+function earliestResetExpiryOf(svc) {
+    const accounts = accountsOf(svc);
+    let earliest = null;
+    for (const entry of (accounts.length ? accounts : [svc])) {
+        const expires = resetExpiryOf(entry);
+        if (expires && (earliest === null || expires < earliest))
+            earliest = expires;
+    }
+    return earliest;
 }
 
 function accountDisplayLabel(acct) {
@@ -374,7 +419,7 @@ var QuotaMeters = class QuotaMeters {
         resetBadge.add_child(resetIcon);
         resetBadge.add_child(resetCountLabel);
 
-        const widget = { spec, group, icon, area, resetBadge, resetCountLabel };
+        const widget = { spec, group, icon, area, resetBadge, resetIcon, resetCountLabel };
 
         area.connect('repaint', (drawingArea) => {
             this._drawBars(drawingArea, spec.id);
@@ -752,6 +797,9 @@ var QuotaMeters = class QuotaMeters {
 
             const resets = totalResetCountOf(svc);
             if (resets > 0) {
+                const color = resetExpiryColor(earliestResetExpiryOf(svc));
+                widget.resetIcon.set_gicon(this._iconForFile(resetIconFile(color, 'reset.svg')));
+                widget.resetCountLabel.set_style(resetTextStyle(color));
                 widget.resetCountLabel.set_text(String(resets));
                 widget.resetBadge.show();
             } else {
@@ -884,15 +932,17 @@ var QuotaMeters = class QuotaMeters {
 
         const tipResets = resetCountOf(acct);
         if (tipResets > 0) {
+            const color = resetExpiryColor(resetExpiryOf(acct));
             const resetRow = new St.BoxLayout({ style_class: 'quota-tip-resets', y_align: Clutter.ActorAlign.CENTER });
             resetRow.add_child(new St.Icon({
-                gicon: this._iconForFile('reset.svg'),
+                gicon: this._iconForFile(resetIconFile(color, 'reset.svg')),
                 icon_size: 13,
                 y_align: Clutter.ActorAlign.CENTER,
             }));
             resetRow.add_child(new St.Label({
                 text: formatResetCount(tipResets),
                 style_class: 'quota-tip-resets-text',
+                style: resetTextStyle(color),
                 y_align: Clutter.ActorAlign.CENTER,
             }));
             this._tooltip.add_child(resetRow);
@@ -1087,15 +1137,17 @@ var QuotaMeters = class QuotaMeters {
 
         const menuResets = resetCountOf(acct);
         if (menuResets > 0) {
+            const color = resetExpiryColor(resetExpiryOf(acct));
             const resetRow = new St.BoxLayout({ style_class: 'quota-menu-resets', y_align: Clutter.ActorAlign.CENTER });
             resetRow.add_child(new St.Icon({
-                gicon: this._iconForFile(dark ? 'reset.svg' : 'reset-dark.svg'),
+                gicon: this._iconForFile(resetIconFile(color, dark ? 'reset.svg' : 'reset-dark.svg')),
                 icon_size: 13,
                 y_align: Clutter.ActorAlign.CENTER,
             }));
             resetRow.add_child(new St.Label({
                 text: formatResetCount(menuResets),
                 style_class: 'quota-menu-resets-text',
+                style: resetTextStyle(color),
                 y_align: Clutter.ActorAlign.CENTER,
             }));
             section.add_child(resetRow);
